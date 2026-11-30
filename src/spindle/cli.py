@@ -1,15 +1,18 @@
 """The command line interface. Most commands are stubs until later work implements them."""
 
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Annotated, NoReturn
 
 import typer
 
 from spindle import __version__, db
+from spindle.collection import sync_collection
 from spindle.config import ConfigError, load_config
+from spindle.discogs import DiscogsClient, DiscogsError
 from spindle.rebuild import rebuild as rebuild_database
+from spindle.search import format_table, search_releases
 
 
 def _typer(help: str) -> typer.Typer:
@@ -59,9 +62,44 @@ def main(
 
 
 @app.command()
-def search(barcode: Barcode = None, catno: Catno = None) -> None:
-    """List candidate CD releases, collection matches first."""
-    _not_implemented()
+def search(
+    barcode: Barcode = None,
+    catno: Catno = None,
+    artist: Annotated[str | None, typer.Option(help="Narrow by artist.")] = None,
+    title: Annotated[str | None, typer.Option(help="Narrow by release title.")] = None,
+) -> None:
+    """List candidate CD releases, collection matches (marked *) first."""
+    if (barcode is None) == (catno is None):
+        raise typer.BadParameter("Give exactly one of --barcode and --catno.")
+    if barcode is not None:
+        # Barcodes are often printed, and so typed, with spaces or hyphens.
+        barcode = barcode.replace(" ", "").replace("-", "")
+        if not (barcode.isascii() and barcode.isdigit()):
+            raise typer.BadParameter("A barcode is made of digits.", param_hint="--barcode")
+    elif not catno.strip():
+        raise typer.BadParameter("The catalogue number is empty.", param_hint="--catno")
+    try:
+        config = load_config()
+        with DiscogsClient(config.require_discogs_token()) as client:
+            # Searching only reads the collection, so it does not create a missing database.
+            opened = (
+                closing(db.connect(config.database)) if config.database.exists() else nullcontext()
+            )
+            with opened as connection:
+                results = search_releases(
+                    client,
+                    connection,
+                    barcode=barcode,
+                    catno=catno,
+                    artist=artist,
+                    title=title,
+                )
+    except (ConfigError, DiscogsError, db.DatabaseError, sqlite3.Error, OSError) as error:
+        _fail(str(error))
+    if not results:
+        typer.echo("No CD releases found.")
+        return
+    typer.echo(format_table(results))
 
 
 @app.command()
@@ -133,7 +171,21 @@ def status() -> None:
 @collection_app.command()
 def sync() -> None:
     """Refresh the cached Discogs collection."""
-    _not_implemented()
+
+    def progress(done: int, total: int) -> None:
+        if done % 25 == 0 or done == total:
+            typer.echo(f"fetched barcodes: {done}/{total}", err=True)
+
+    try:
+        config = load_config()
+        token = config.require_discogs_token()
+        # The database is opened first, so that a bad path fails before the slow part.
+        with closing(db.connect(config.database)) as connection, DiscogsClient(token) as client:
+            report = sync_collection(client, connection, progress)
+    except (ConfigError, DiscogsError, db.DatabaseError, sqlite3.Error, OSError) as error:
+        _fail(str(error))
+    typer.echo(f"stored: {report.stored}")
+    typer.echo(f"CDs: {report.cds}")
 
 
 @db_app.command()

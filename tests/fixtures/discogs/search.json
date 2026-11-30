@@ -1,0 +1,50 @@
+{
+  "pagination": {
+    "page": 1,
+    "pages": 1
+  },
+  "results": [
+    {
+      "id": 100,
+      "title": "Aphex Twin - ...I Care Because You Do",
+      "label": [
+        "Warp Records",
+        "Other"
+      ],
+      "catno": "WARP CD 30",
+      "year": "1995",
+      "country": "UK",
+      "master_id": 5,
+      "formats": [
+        {
+          "name": "CD",
+          "qty": "1",
+          "descriptions": [
+            "Album"
+          ]
+        }
+      ]
+    },
+    {
+      "id": 200,
+      "title": "Cosmic Jokers, The (2)* - Galactic Supermarket",
+      "label": [
+        "Warp Records",
+        "Other"
+      ],
+      "catno": "WARP CD 30",
+      "year": "",
+      "country": "UK",
+      "master_id": 0,
+      "formats": [
+        {
+          "name": "CD",
+          "qty": "1",
+          "descriptions": [
+            "Album"
+          ]
+        }
+      ]
+    }
+  ]
+}

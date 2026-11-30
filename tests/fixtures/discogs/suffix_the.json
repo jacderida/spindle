@@ -1,0 +1,38 @@
+{
+  "id": 6,
+  "title": "  Jokers  ",
+  "artists": [
+    {
+      "name": "Cosmic Jokers, The (2)",
+      "anv": "",
+      "join": ""
+    }
+  ],
+  "labels": [
+    {
+      "name": "Kosmische (5)",
+      "catno": "NONE"
+    },
+    {
+      "name": "Other",
+      "catno": "X"
+    }
+  ],
+  "year": 1999,
+  "formats": [
+    {
+      "name": "CD",
+      "qty": "1",
+      "descriptions": [
+        "Album"
+      ]
+    }
+  ],
+  "tracklist": [
+    {
+      "position": "1",
+      "type_": "track",
+      "title": " One "
+    }
+  ]
+}

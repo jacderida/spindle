@@ -1,0 +1,49 @@
+{
+  "id": 1,
+  "title": "Headings",
+  "artists": [
+    {
+      "name": "Example Artist",
+      "anv": "",
+      "join": ""
+    }
+  ],
+  "labels": [
+    {
+      "name": "Example Label",
+      "catno": "EX 1"
+    }
+  ],
+  "year": 1999,
+  "formats": [
+    {
+      "name": "CD",
+      "qty": "1",
+      "descriptions": [
+        "Album"
+      ]
+    }
+  ],
+  "tracklist": [
+    {
+      "position": "",
+      "type_": "heading",
+      "title": "Side One"
+    },
+    {
+      "position": "1",
+      "type_": "track",
+      "title": "First"
+    },
+    {
+      "position": "",
+      "type_": "heading",
+      "title": "Side Two"
+    },
+    {
+      "position": "2",
+      "type_": "track",
+      "title": "Second"
+    }
+  ]
+}

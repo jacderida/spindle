@@ -1,0 +1,56 @@
+{
+  "id": 2,
+  "title": "Suite",
+  "artists": [
+    {
+      "name": "Example Artist",
+      "anv": "",
+      "join": ""
+    }
+  ],
+  "labels": [
+    {
+      "name": "Example Label",
+      "catno": "EX 1"
+    }
+  ],
+  "year": 1999,
+  "formats": [
+    {
+      "name": "CD",
+      "qty": "1",
+      "descriptions": [
+        "Album"
+      ]
+    }
+  ],
+  "tracklist": [
+    {
+      "position": "1",
+      "type_": "track",
+      "title": "Intro"
+    },
+    {
+      "position": "",
+      "type_": "index",
+      "title": "The Suite",
+      "sub_tracks": [
+        {
+          "position": "2a",
+          "type_": "track",
+          "title": "Part One"
+        },
+        {
+          "position": "2b",
+          "type_": "track",
+          "title": "Part Two"
+        }
+      ]
+    },
+    {
+      "position": "3",
+      "type_": "track",
+      "title": "Outro"
+    }
+  ]
+}
