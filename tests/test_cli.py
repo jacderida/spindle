@@ -47,8 +47,6 @@ def test_version() -> None:
 @pytest.mark.parametrize(
     "args",
     [
-        ["search", "--barcode", "5021603000303"],
-        ["search", "--catno", "WARP CD 30"],
         ["check", "1"],
         ["rip", "1", "--disc", "2"],
         ["encode", "1"],
@@ -61,7 +59,6 @@ def test_version() -> None:
         ["backfill", "--redo", "some/release"],
         ["retag", "some/release"],
         ["status"],
-        ["collection", "sync"],
     ],
 )
 def test_stub_is_not_implemented(args: list[str]) -> None:

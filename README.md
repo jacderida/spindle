@@ -4,9 +4,15 @@ A command line tool that takes an audio CD from the drive to a tagged FLAC relea
 archive, using [Discogs](https://www.discogs.com) for metadata. It rips with `cdparanoia`, verifies
 the rip, encodes with `flac`, tags, and records what it did in a SQLite database.
 
-The project is at an early stage: only `spindle db rebuild`, which records the releases already in
-the archive in the database, is implemented. See [docs/design.md](docs/design.md) for what the
-other commands will do.
+The project is at an early stage. These commands are implemented:
+
+- `spindle search --barcode <digits>` or `--catno <text>`, optionally narrowed with `--artist` and
+  `--title`, lists matching CD releases on Discogs. `*` marks one in your collection.
+- `spindle collection sync` caches your Discogs collection. The first run fetches each CD to get its
+  barcodes, so it takes about a minute for every 60 CDs.
+- `spindle db rebuild` records the releases already in the archive in the database.
+
+See [docs/design.md](docs/design.md) for what the other commands will do.
 
 ## Requirements
 

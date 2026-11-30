@@ -1,0 +1,104 @@
+{
+  "pagination": {
+    "page": 1,
+    "pages": 1
+  },
+  "releases": [
+    {
+      "id": 200,
+      "instance_id": 2000,
+      "basic_information": {
+        "id": 200,
+        "master_id": 0,
+        "title": "On CD",
+        "year": 1995,
+        "artists": [
+          {
+            "name": "Aphex Twin",
+            "anv": "",
+            "join": ""
+          }
+        ],
+        "labels": [
+          {
+            "name": "Warp Records",
+            "catno": "WARP CD 30"
+          }
+        ],
+        "formats": [
+          {
+            "name": "CD",
+            "qty": "1",
+            "descriptions": [
+              "Album"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 200,
+      "instance_id": 2000,
+      "basic_information": {
+        "id": 200,
+        "master_id": 0,
+        "title": "On CD",
+        "year": 1995,
+        "artists": [
+          {
+            "name": "Aphex Twin",
+            "anv": "",
+            "join": ""
+          }
+        ],
+        "labels": [
+          {
+            "name": "Warp Records",
+            "catno": "WARP CD 30"
+          }
+        ],
+        "formats": [
+          {
+            "name": "CD",
+            "qty": "1",
+            "descriptions": [
+              "Album"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 300,
+      "instance_id": 3000,
+      "basic_information": {
+        "id": 300,
+        "master_id": 0,
+        "title": "On vinyl",
+        "year": 1995,
+        "artists": [
+          {
+            "name": "Aphex Twin",
+            "anv": "",
+            "join": ""
+          }
+        ],
+        "labels": [
+          {
+            "name": "Warp Records",
+            "catno": "WARP CD 30"
+          }
+        ],
+        "formats": [
+          {
+            "name": "Vinyl",
+            "qty": "1",
+            "descriptions": [
+              "Album"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "id": 5,
+  "title": "Analogue",
+  "artists": [
+    {
+      "name": "Aphex Twin",
+      "anv": "AFX",
+      "join": ""
+    }
+  ],
+  "labels": [
+    {
+      "name": "Example Label",
+      "catno": "EX 1"
+    }
+  ],
+  "year": 1999,
+  "formats": [
+    {
+      "name": "CD",
+      "qty": "1",
+      "descriptions": [
+        "Album"
+      ]
+    }
+  ],
+  "tracklist": [
+    {
+      "position": "1",
+      "type_": "track",
+      "title": "One"
+    }
+  ]
+}

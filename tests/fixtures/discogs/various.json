@@ -1,0 +1,58 @@
+{
+  "id": 4,
+  "title": "Compilation",
+  "artists": [
+    {
+      "name": "Various Artists",
+      "anv": "",
+      "join": ""
+    }
+  ],
+  "labels": [
+    {
+      "name": "Example Label",
+      "catno": "EX 1"
+    }
+  ],
+  "year": 1999,
+  "formats": [
+    {
+      "name": "CD",
+      "qty": "1",
+      "descriptions": [
+        "Album"
+      ]
+    }
+  ],
+  "tracklist": [
+    {
+      "position": "1",
+      "type_": "track",
+      "title": "One",
+      "artists": [
+        {
+          "name": "First Act",
+          "anv": "",
+          "join": ""
+        }
+      ]
+    },
+    {
+      "position": "2",
+      "type_": "track",
+      "title": "Two",
+      "artists": [
+        {
+          "name": "Second Act (3)",
+          "anv": "",
+          "join": ""
+        }
+      ]
+    },
+    {
+      "position": "3",
+      "type_": "track",
+      "title": "Three"
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "id": 3,
+  "title": "Double",
+  "artists": [
+    {
+      "name": "Example Artist",
+      "anv": "",
+      "join": ""
+    }
+  ],
+  "labels": [
+    {
+      "name": "Example Label",
+      "catno": "EX 1"
+    }
+  ],
+  "year": 1999,
+  "formats": [
+    {
+      "name": "CD",
+      "qty": "2",
+      "descriptions": [
+        "Album"
+      ]
+    }
+  ],
+  "tracklist": [
+    {
+      "position": "1-01",
+      "type_": "track",
+      "title": "A"
+    },
+    {
+      "position": "1-02",
+      "type_": "track",
+      "title": "B"
+    },
+    {
+      "position": "2-01",
+      "type_": "track",
+      "title": "C"
+    },
+    {
+      "position": "2-02",
+      "type_": "track",
+      "title": "D"
+    }
+  ]
+}
