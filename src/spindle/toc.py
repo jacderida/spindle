@@ -34,8 +34,13 @@ class Toc:
     """A disc's table of contents, as libdiscid reports it.
 
     libdiscid leaves out data tracks that follow the last audio track (as on "enhanced" CDs) and
-    then gives a lead-out 11400 frames before the data track. Such tracks are not recorded here.
-    Data tracks before an audio track are listed, with `audio` false.
+    then gives a lead-out 11400 frames before the data track, so `last_track`, `leadout` and
+    `freedb_id` describe the audio session only. Data tracks before an audio track are listed, with
+    `audio` false.
+
+    The `drive_` fields hold what the drive itself reports, which AccurateRip needs: the start of
+    every track from `first_track` up, data tracks after the audio included, and the real lead-out.
+    They are None, with the reason in `drive_error`, if the drive could not be asked.
     """
 
     first_track: int
@@ -43,6 +48,9 @@ class Toc:
     leadout: int  # frames, including the lead-in
     freedb_id: str
     tracks: tuple[TocTrack, ...]
+    drive_offsets: tuple[int, ...] | None = None  # frames, including the lead-in
+    drive_leadout: int | None = None  # frames, including the lead-in
+    drive_error: str | None = None
 
     @property
     def audio_tracks(self) -> tuple[TocTrack, ...]:
@@ -60,7 +68,8 @@ class Toc:
 def read_toc(device: str) -> tuple[Toc, str]:
     """Read the table of contents, returning it with the output of `cdparanoia -Q`.
 
-    libdiscid gives the offsets; cdparanoia says which tracks hold audio.
+    libdiscid gives the offsets; cdparanoia says which tracks hold audio. The drive is also asked
+    directly for the tracks libdiscid leaves out; failing that is not an error here.
     """
     try:
         disc = discid.read(device)
@@ -84,12 +93,28 @@ def read_toc(device: str) -> tuple[Toc, str]:
         )
         for track in disc.tracks
     )
+    try:
+        drive = tools.read_drive_toc(device)
+    except OSError as error:
+        drive_fields = {"drive_error": str(error)}
+    else:
+        if drive.first_track != disc.first_track_num:
+            drive_fields = {
+                "drive_error": f"the drive's first track is {drive.first_track}, "
+                f"libdiscid's is {disc.first_track_num}"
+            }
+        else:
+            drive_fields = {
+                "drive_offsets": tuple(start + LEAD_IN_FRAMES for start in drive.starts),
+                "drive_leadout": drive.leadout + LEAD_IN_FRAMES,
+            }
     toc = Toc(
         first_track=disc.first_track_num,
         last_track=disc.last_track_num,
         leadout=disc.sectors,
         freedb_id=disc.freedb_id,
         tracks=tracks,
+        **drive_fields,
     )
     return toc, query
 

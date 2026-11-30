@@ -11,8 +11,10 @@ The project is at an early stage. These commands are implemented:
 - `spindle collection sync` caches your Discogs collection. The first run fetches each CD to get its
   barcodes, so it takes about a minute for every 60 CDs.
 - `spindle rip <discogs-id> [--disc N]` rips the audio tracks of the disc in the drive into
-  `<staging_dir>/<discogs-id>/CD<N>/`. Until AccurateRip checking exists, every track is ripped
-  twice and the passes compared. `--force` replaces a completed rip.
+  `<staging_dir>/<discogs-id>/CD<N>/`. Each track is checked against
+  [AccurateRip](http://www.accuraterip.com); a track AccurateRip does not confirm, or any track of a
+  disc it does not know, is ripped a second time and the passes compared. `--no-accuraterip` skips
+  the lookup and always rips twice. `--force` replaces a completed rip.
 - `spindle db rebuild` records the releases already in the archive in the database.
 
 See [docs/design.md](docs/design.md) for what the other commands will do.
@@ -55,7 +57,7 @@ archive_dir = "/mnt/music/sorted/archive"
 staging_dir = "/mnt/music/incoming/wav"
 database    = "/mnt/music/sorted/spindle.db"
 device      = "/dev/sr0"
-read_offset = 6   # drive read offset in samples
+read_offset = 6   # drive read offset in samples; +6 is AccurateRip's figure for the iHAS124 E
 
 [discogs]
 token = "your-personal-access-token"   # no default

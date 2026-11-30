@@ -1,7 +1,7 @@
 """Checking a rip against an outside source.
 
-AccurateRip is not implemented yet, so the only verifier knows no disc and every rip takes two
-passes.
+`spindle.accuraterip` holds the real verifier. `NullVerifier` knows no disc, so every rip with it
+takes two passes.
 """
 
 from dataclasses import dataclass
@@ -12,12 +12,23 @@ from spindle.toc import Toc
 
 
 @dataclass(frozen=True, kw_only=True)
+class Pressing:
+    """One set of outside checksums for a disc, with one entry per audio track, in order."""
+
+    checksums: tuple[int, ...]
+    confidences: tuple[int, ...]  # how many rips agreed on each checksum
+
+
+@dataclass(frozen=True, kw_only=True)
 class DiscLookup:
     """What is known about a disc before it is ripped."""
 
     known: bool
     pressings: int = 0
     confidence: int = 0  # the highest seen
+    entries: tuple[Pressing, ...] = ()
+    disc_ids: tuple[str, str] | None = None  # AccurateRip's two disc IDs, if they were computed
+    warning: str | None = None  # why the disc could not be looked up, if it could not
 
 
 @dataclass(frozen=True, kw_only=True)

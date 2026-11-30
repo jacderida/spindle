@@ -2,7 +2,9 @@
 
 import json
 import sqlite3
+import struct
 import subprocess
+import sys
 import wave
 import zlib
 from collections.abc import Iterator
@@ -12,14 +14,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import discid
+import httpx
 import pytest
+import respx
 from typer.testing import CliRunner
 
+from spindle import accuraterip as accuraterip_module
 from spindle import db, tools
+from spindle.accuraterip import AccurateRipVerifier, DiscIds, checksums, disc_ids, full_tracks
 from spindle.cli import app
 from spindle.config import Config
 from spindle.rip import RipError, RipReport, rip_disc
-from spindle.toc import Toc, TocError
+from spindle.toc import Toc, TocError, read_toc
 from spindle.verify import DiscLookup, NullVerifier, TrackVerdict, Verifier
 
 SECTORS = 2  # per track, to keep the WAVs tiny
@@ -37,6 +43,9 @@ class FakeDrive:
     tracks: int = 3
     first_offset: int = 150
     data_tracks: set[int] = field(default_factory=set)
+    # A data session after the audio, of this many sectors, as on an enhanced CD. libdiscid and
+    # cdparanoia leave it out; only the drive's own table of contents has it.
+    enhanced_data: int | None = None
     # For a track, the variant of audio each successive rip of it gives; then variant 0.
     variants: dict[int, list[int]] = field(default_factory=dict)
     fail_track: int | None = None
@@ -55,6 +64,14 @@ class FakeDrive:
             sectors=self.first_offset + self.tracks * SECTORS,
             freedb_id="0a000b03",
         )
+
+    def read_drive_toc(self, device: str) -> tools.DriveToc:
+        starts = [self.first_offset - 150 + (n - 1) * SECTORS for n in range(1, self.tracks + 1)]
+        leadout = self.first_offset - 150 + self.tracks * SECTORS
+        if self.enhanced_data is not None:
+            starts.append(leadout + 11400)
+            leadout = starts[-1] + self.enhanced_data
+        return tools.DriveToc(first_track=1, starts=tuple(starts), leadout=leadout)
 
     def run(self, args, **kwargs) -> subprocess.CompletedProcess[str]:
         command = [str(arg) for arg in args]
@@ -97,7 +114,16 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> FakeDrive:
     drive = FakeDrive()
     monkeypatch.setattr(discid, "read", drive.read)
     monkeypatch.setattr(tools, "run", drive.run)
+    monkeypatch.setattr(tools, "read_drive_toc", drive.read_drive_toc)
     return drive
+
+
+@pytest.fixture
+def accuraterip() -> Iterator[respx.MockRouter]:
+    """AccurateRip, knowing no disc unless a test adds a route. Any other request fails."""
+    with respx.mock(base_url=accuraterip_module.BASE_URL, assert_all_called=False) as router:
+        router.get(url__regex=r".*").respond(404)
+        yield router
 
 
 @pytest.fixture
@@ -393,7 +419,9 @@ def use_config(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
         ([], "y\n", 0, True),
     ],
 )
-def test_cli_unverifiable_track(drive, config, monkeypatch, args, answer, exit_code, asked) -> None:
+def test_cli_unverifiable_track(
+    drive, accuraterip, config, monkeypatch, args, answer, exit_code, asked
+) -> None:
     use_config(config, monkeypatch)
     drive.variants[1] = [1, 2, 3, 4, 5]
 
@@ -404,7 +432,7 @@ def test_cli_unverifiable_track(drive, config, monkeypatch, args, answer, exit_c
     assert (disc_dir(config) / "rip.json").exists() is (exit_code == 0)
 
 
-def test_cli_rip_never_ejects(drive, config, monkeypatch) -> None:
+def test_cli_rip_never_ejects(drive, accuraterip, config, monkeypatch) -> None:
     use_config(config, monkeypatch)
 
     result = CliRunner().invoke(app, ["rip", str(RELEASE), "--disc", "2", "--no-eject"])
@@ -419,3 +447,142 @@ def test_eject(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tools, "run", lambda args: calls.append(args))
     tools.eject("/dev/fake")
     assert calls == [["eject", "/dev/fake"]]
+
+
+# AccurateRip, end to end with the fake drive. The checksums themselves are tested in
+# test_accuraterip.py; here they only need to be what the verifier computes.
+
+
+@pytest.fixture
+def long_tracks(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The first and last 2940 samples of a disc are not checksummed, so two sectors are too short.
+    monkeypatch.setattr(sys.modules[__name__], "SECTORS", 12)
+
+
+def ar_entry(ids: DiscIds, sums: list[int], confidence: int) -> bytes:
+    data = struct.pack("<BLLL", ids.audio_tracks, ids.id1, ids.id2, ids.freedb)
+    return data + b"".join(struct.pack("<BLL", confidence, value, 0) for value in sums)
+
+
+def ar_sums(tmp_path: Path, tracks: list[int]) -> tuple[list[int], list[int]]:
+    """The v1 and v2 checksums that the fake drive's audio gives, for each of `tracks`."""
+    v1, v2 = [], []
+    for index, track in enumerate(tracks):
+        path = tmp_path / f"expected{track}.wav"
+        with wave.open(str(path), "wb") as file:
+            file.setnchannels(2)
+            file.setsampwidth(2)
+            file.setframerate(44100)
+            file.writeframes(samples(track))
+        sums = checksums(path, first=index == 0, last=index == len(tracks) - 1)
+        v1.append(sums[0])
+        v2.append(sums[1])
+    return v1, v2
+
+
+def known_disc(router: respx.MockRouter, tmp_path: Path, wrong: int | None = None) -> DiscIds:
+    """Put the fake disc in AccurateRip, as v1 and v2 entries, with `wrong` mismatching."""
+    toc, _ = read_toc("/dev/fake")
+    ids = disc_ids(*full_tracks(toc))
+    numbers = [track.number for track in toc.audio_tracks]
+    v1, v2 = ar_sums(tmp_path, numbers)
+    if wrong is not None:
+        index = numbers.index(wrong)
+        v1[index] ^= 1
+        v2[index] ^= 1
+    router.routes.clear()  # routes match in order, so this one goes before the catch-all
+    router.get(ids.path).respond(200, content=ar_entry(ids, v1, 9) + ar_entry(ids, v2, 4))
+    router.get(url__regex=r".*").respond(404)
+    return ids
+
+
+def test_accuraterip_match_takes_one_pass(
+    drive, accuraterip, long_tracks, config, connection, rip, messages, tmp_path
+) -> None:
+    ids = known_disc(accuraterip, tmp_path)
+
+    report = rip(verifier=AccurateRipVerifier())
+
+    assert drive.ripped() == [1, 2, 3]
+    assert messages[0] == "AccurateRip: known disc, 2 pressings, confidence up to 9"
+    assert "3 tracks, 3 verified" in report.summary()
+    v1, v2 = ar_sums(tmp_path, [1, 2, 3])
+    tracks = stored_tracks(connection)
+    assert [t.result for t in tracks] == [db.TrackResult.VERIFIED] * 3
+    assert [(t.ar_v1, t.ar_v2, t.ar_confidence) for t in tracks] == [
+        (a, b, 9) for a, b in zip(v1, v2, strict=True)
+    ]
+    assert [t.crc32_pass2 for t in tracks] == [None] * 3
+    release = db.get_release_by_discogs_id(connection, RELEASE)
+    (disc,) = db.list_discs(connection, release.id)
+    assert (disc.ar_id1, disc.ar_id2) == (f"{ids.id1:08x}", f"{ids.id2:08x}")
+    assert disc.toc_json and disc.cddb_id and disc.rip_log
+    assert read_json(config)["accuraterip_ids"] == [disc.ar_id1, disc.ar_id2]
+
+
+def test_accuraterip_mismatch_rips_that_track_again(
+    drive, accuraterip, long_tracks, connection, rip, tmp_path
+) -> None:
+    known_disc(accuraterip, tmp_path, wrong=2)
+
+    report = rip(verifier=AccurateRipVerifier())
+
+    assert drive.ripped() == [1, 2, 3, 2]
+    assert "2 verified, 1 self-verified" in report.summary()
+    second = stored_tracks(connection)[1]
+    assert second.result is db.TrackResult.SELF_VERIFIED
+    assert second.ar_v1 is not None and second.ar_confidence is None
+
+
+def test_accuraterip_enhanced_cd(drive, accuraterip, long_tracks, connection, rip, tmp_path):
+    drive.enhanced_data = 5000
+    ids = known_disc(accuraterip, tmp_path)
+
+    rip(verifier=AccurateRipVerifier())
+
+    assert drive.ripped() == [1, 2, 3]
+    # The data track counts towards the freedb ID but not the AccurateRip track count.
+    assert ids.path.startswith(f"{ids.id1 & 0xF:x}/")
+    assert f"dBAR-003-{ids.id1:08x}-{ids.id2:08x}-" in ids.path
+    assert ids.freedb & 0xFF == 4
+
+
+def test_cli_rip_survives_accuraterip_failure(drive, accuraterip, config, monkeypatch) -> None:
+    use_config(config, monkeypatch)
+    accuraterip.routes.clear()
+    accuraterip.get(url__regex=r".*").mock(side_effect=httpx.ConnectError("no route to host"))
+
+    result = CliRunner().invoke(app, ["rip", str(RELEASE)])
+
+    assert result.exit_code == 0, result.output
+    assert "Warning: AccurateRip could not be reached: no route to host" in result.output
+    assert "AccurateRip: unknown disc, two passes needed" in result.output
+    assert drive.ripped() == [1, 2, 3, 1, 2, 3]
+
+
+def test_cli_rip_without_accuraterip(drive, config, monkeypatch) -> None:
+    use_config(config, monkeypatch)
+
+    with respx.mock:  # any request would fail the test
+        result = CliRunner().invoke(app, ["rip", str(RELEASE), "--no-accuraterip"])
+
+    assert result.exit_code == 0, result.output
+    assert drive.ripped() == [1, 2, 3, 1, 2, 3]
+
+
+def test_unreadable_drive_toc_gives_an_unknown_disc(
+    drive, accuraterip, config, connection, rip, messages, monkeypatch
+) -> None:
+    def fail(device: str):
+        raise PermissionError(13, "Permission denied", device)
+
+    monkeypatch.setattr(tools, "read_drive_toc", fail)
+
+    rip(verifier=AccurateRipVerifier())
+
+    assert messages[0].startswith("Warning: cannot identify the disc to AccurateRip")
+    assert "Permission denied" in messages[0]
+    assert messages[1] == "AccurateRip: unknown disc, two passes needed"
+    assert drive.ripped() == [1, 2, 3, 1, 2, 3]
+    assert not accuraterip.calls
+    assert "Permission denied" in read_json(config)["toc"]["drive_error"]
