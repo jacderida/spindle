@@ -62,6 +62,7 @@ class ReleaseRow:
     match_method: MatchMethod | None = None
     match_explanation: str | None = None
     review_toml: str | None = None
+    review_accepted_at: str | None = None  # when the user accepted `review_toml`
     created_at: str | None = None  # set by the database
     updated_at: str | None = None  # set by the database
 
@@ -189,9 +190,13 @@ def _initial_schema(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _add_review_accepted_at(connection: sqlite3.Connection) -> None:
+    connection.execute("ALTER TABLE releases ADD COLUMN review_accepted_at TEXT")
+
+
 # Append to this list; never change a migration that has been merged. The position of a migration
 # is its schema version, stored in `PRAGMA user_version`.
-MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_initial_schema]
+MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_initial_schema, _add_review_accepted_at]
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -323,6 +328,13 @@ def find_releases_by_label_catno(
 
 def list_releases(connection: sqlite3.Connection) -> list[ReleaseRow]:
     return _all(connection, ReleaseRow, "SELECT * FROM releases ORDER BY id")
+
+
+def save_review(connection: sqlite3.Connection, row: ReleaseRow, review_toml: str) -> ReleaseRow:
+    """Store a review document the user has just accepted on a release row, new or existing."""
+    with transaction(connection):
+        accepted = replace(row, review_toml=review_toml, review_accepted_at=_now(connection))
+        return upsert_release(connection, accepted)
 
 
 # Discs and tracks

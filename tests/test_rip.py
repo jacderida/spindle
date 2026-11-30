@@ -365,8 +365,8 @@ def test_short_file_stops_the_rip(drive, config, rip) -> None:
 
 def test_completed_rip_needs_force(drive, config, connection, rip) -> None:
     rip()
-    stale = disc_dir(config) / "01.flac"
-    stale.touch()
+    for name in ("01.flac", "02 - Renamed by tag.flac"):
+        (disc_dir(config) / name).touch()
     calls = len(drive.calls)
 
     with pytest.raises(RipError, match="--force"):

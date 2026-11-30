@@ -6,15 +6,21 @@ from pathlib import Path
 from typing import Annotated, NoReturn
 
 import typer
+from mutagen import MutagenError
 
-from spindle import __version__, db
+from spindle import __version__, db, tools
 from spindle.accuraterip import AccurateRipVerifier
 from spindle.collection import sync_collection
 from spindle.config import ConfigError, load_config
 from spindle.discogs import DiscogsClient, DiscogsError
+from spindle.encode import encode_release
 from spindle.rebuild import rebuild as rebuild_database
+from spindle.release import fetch_release
+from spindle.review import ReviewError
 from spindle.rip import RipError, rip_disc
 from spindle.search import format_table, search_releases
+from spindle.staging import StagingError
+from spindle.tag import tag_release
 from spindle.toc import TocError
 from spindle.tools import ToolError
 from spindle.verify import NullVerifier
@@ -175,13 +181,59 @@ def rip(
 @app.command()
 def encode(release_id: ReleaseId) -> None:
     """Encode staged WAVs to FLAC."""
-    _not_implemented()
+    try:
+        encode_release(load_config(), release_id, echo=typer.echo)
+    except (ConfigError, StagingError, ToolError, OSError) as error:
+        _fail(str(error))
 
 
 @app.command()
-def tag(release_id: ReleaseId) -> None:
+def tag(
+    release_id: ReleaseId,
+    review: Annotated[
+        bool, typer.Option("--review", help="Review again, even if a review was accepted.")
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes", help="Never ask: accept the review, or fail if it would need an edit."
+        ),
+    ] = False,
+) -> None:
     """Write tags and cover, reviewing first if no review was accepted."""
-    _not_implemented()
+
+    def ask(prompt: str) -> str:
+        return typer.prompt(prompt, default="", show_default=False)
+
+    try:
+        config = load_config()
+        token = config.require_discogs_token()
+        with closing(db.connect(config.database)) as connection, DiscogsClient(token) as client:
+            target = tag_release(
+                config,
+                connection,
+                release_id,
+                fetch=lambda number: fetch_release(client, number),
+                download=client.download_image,
+                editor=tools.edit_file,
+                ask=ask,
+                echo=typer.echo,
+                review=review,
+                yes=yes,
+            )
+    except (
+        ConfigError,
+        DiscogsError,
+        ReviewError,
+        StagingError,
+        ToolError,
+        MutagenError,
+        db.DatabaseError,
+        sqlite3.Error,
+        OSError,
+    ) as error:
+        _fail(str(error))
+    typer.echo(f"Tagged. It will be imported to {target}")
 
 
 @app.command("import")

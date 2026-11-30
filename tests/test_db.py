@@ -72,6 +72,25 @@ def test_failed_migration_changes_nothing(tmp_path: Path, monkeypatch: pytest.Mo
     connection.close()
 
 
+def test_migration_keeps_rows_stored_before_review_acceptance_was_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "spindle.db"
+    every = list(db.MIGRATIONS)
+    monkeypatch.setattr(db, "MIGRATIONS", every[:1])
+    connection = db.connect(path)
+    connection.execute(
+        "INSERT INTO releases (discogs_id, label, catno, album_artist, title, origin, state, "
+        "created_at, updated_at) VALUES (1, '', '', '', 'Old', 'cd', 'staging', '', '')"
+    )
+    connection.close()
+    monkeypatch.setattr(db, "MIGRATIONS", every)
+    connection = db.connect(path)
+    row = db.get_release_by_discogs_id(connection, 1)
+    assert (row.title, row.review_accepted_at) == ("Old", None)
+    connection.close()
+
+
 def test_newer_schema_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "spindle.db"
     connection = db.connect(path)

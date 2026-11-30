@@ -1,14 +1,14 @@
 """The only place that runs external programs.
 
-No other module may call `subprocess`, so that tests can replace these with fakes. The per-tool
-functions are placeholders to be filled in as the commands that need them are written.
+No other module may call `subprocess`, so that tests can replace these with fakes.
 """
 
 import fcntl
 import os
+import shlex
 import struct
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -100,9 +100,13 @@ def read_drive_toc(device: str) -> DriveToc:
         os.close(fd)
 
 
-def flac() -> None:
-    """Encode WAV files to FLAC."""
-    raise NotImplementedError
+def flac_encode(wav: Path, output: Path) -> subprocess.CompletedProcess[str]:
+    """Encode one WAV file at the highest level, verifying the result against the input.
+
+    flac refuses to overwrite `output`, and gives it the WAV's modification time, truncated to
+    the second.
+    """
+    return run(["flac", "-8", "--verify", "--silent", "-o", output, wav])
 
 
 def eject(device: str) -> None:
@@ -110,6 +114,14 @@ def eject(device: str) -> None:
     run(["eject", device])
 
 
-def editor() -> None:
-    """Open a file in the user's $EDITOR."""
-    raise NotImplementedError
+def edit_file(path: Path, env: Mapping[str, str] | None = None) -> None:
+    """Open a file in $VISUAL, else $EDITOR, else nvim, and wait for the editor to exit."""
+    env = os.environ if env is None else env
+    editor = env.get("VISUAL") or env.get("EDITOR") or "nvim"
+    try:
+        command = shlex.split(editor)
+    except ValueError as error:
+        raise ToolError(f"Cannot understand the editor command {editor!r}: {error}") from error
+    if not command:
+        raise ToolError("The editor command is blank. Check $VISUAL and $EDITOR.")
+    run([*command, path], capture=False)
