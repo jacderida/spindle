@@ -15,6 +15,12 @@ The project is at an early stage. These commands are implemented:
   [AccurateRip](http://www.accuraterip.com); a track AccurateRip does not confirm, or any track of a
   disc it does not know, is ripped a second time and the passes compared. `--no-accuraterip` skips
   the lookup and always rips twice. `--force` replaces a completed rip.
+- `spindle encode <discogs-id>` encodes the staged WAVs to FLAC, keeping the WAVs. FLACs that are
+  already up to date are left alone.
+- `spindle tag <discogs-id>` writes the tags and the cover into the staged FLACs and renames them.
+  If no accepted review matches the staged discs, it first shows a summary of the Discogs metadata
+  to accept, edit (as TOML, in `$VISUAL`, `$EDITOR` or `nvim`) or quit. `--review` asks even when
+  one does match. `--yes` accepts without asking, and fails if an edit would be needed.
 - `spindle db rebuild` records the releases already in the archive in the database.
 
 See [docs/design.md](docs/design.md) for what the other commands will do.

@@ -67,3 +67,21 @@ def test_read_drive_toc(monkeypatch: pytest.MonkeyPatch) -> None:
     assert requests == [(1, 1), (2, 1), (3, 1), (0xAA, 1)]  # all in LBA format
     assert opened == ["/dev/fake", ("closed", 42)]
     assert tools._TOCENTRY.size == 12  # sizeof(struct cdrom_tocentry)
+
+
+@pytest.mark.parametrize(
+    ("env", "command"),
+    [
+        ({"VISUAL": "code --wait", "EDITOR": "vi"}, ["code", "--wait"]),
+        ({"VISUAL": "", "EDITOR": "vi"}, ["vi"]),
+        ({}, ["nvim"]),
+    ],
+)
+def test_editor_choice(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], command: list[str]
+) -> None:
+    calls = []
+    monkeypatch.setattr(tools, "run", lambda args, **kwargs: calls.append((args, kwargs)))
+    tools.edit_file(Path("release.toml"), env)
+    # The editor needs the terminal.
+    assert calls == [([*command, Path("release.toml")], {"capture": False})]

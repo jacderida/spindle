@@ -48,8 +48,6 @@ def test_version() -> None:
     "args",
     [
         ["check", "1"],
-        ["encode", "1"],
-        ["tag", "1"],
         ["import", "1"],
         ["add", "--id", "1", "--resume"],
         ["add", "--barcode", "5021603000303"],

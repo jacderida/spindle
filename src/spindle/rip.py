@@ -27,7 +27,8 @@ LOG_NAME = "rip.log"  # written only when a rip fails
 MAX_PASSES = 5
 
 _SAMPLES_PER_SECTOR = 588
-_TRACK_FILE = re.compile(r"\d\d\.(wav|flac)\Z")
+# The WAVs, and their FLACs both as `encode` writes them and as `tag` renames them.
+_TRACK_FILE = re.compile(r"\d\d(\.wav|( - .*)?\.flac)\Z", re.DOTALL)
 
 
 class RipError(Exception):
