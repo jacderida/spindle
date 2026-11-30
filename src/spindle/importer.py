@@ -1,0 +1,317 @@
+"""Moving a tagged release from staging into the archive: `spindle import`.
+
+The CD will be sold afterwards, so staging, WAVs included, is deleted only once the files are in
+the archive and the database records them.
+
+`import.json` in the release's staging directory marks an import that has started. It lets an
+interrupted one be run again: FLACs already at their destination are then known to be its own.
+"""
+
+import contextlib
+import errno
+import filecmp
+import json
+import os
+import shutil
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from mutagen.flac import FLAC
+
+from spindle import db
+from spindle.archive import COVER_NAME
+from spindle.check import holds_flac
+from spindle.config import Config
+from spindle.discogs import DiscogsError
+from spindle.model import Release
+from spindle.naming import NO_LABEL, clean_catno, release_dir, track_filename, track_path
+from spindle.review import document_problems, saved_review
+from spindle.staging import StagedDisc, release_directory, staged_discs
+from spindle.tagging import track_tags
+
+IMPORT_MARKER = "import.json"
+FILE_MODE = 0o644
+DIRECTORY_MODE = 0o755
+
+
+class ImportFailed(Exception):
+    """The release cannot be imported."""
+
+
+@dataclass(frozen=True)
+class _File:
+    source: Path  # in staging
+    destination: Path  # in the archive
+
+
+def accepted_review(connection: sqlite3.Connection, discogs_id: int) -> Release | None:
+    """The review the user accepted, if there is one."""
+    row = db.get_release_by_discogs_id(connection, discogs_id)
+    if row is None or row.review_accepted_at is None:
+        return None
+    return saved_review(connection, discogs_id)
+
+
+def import_started(config: Config, discogs_id: int) -> bool:
+    """Whether an import of what is now in staging was begun and not finished."""
+    return _marked_target(config, discogs_id) is not None
+
+
+def is_tagged(release: Release, discs: list[StagedDisc]) -> bool:
+    """Whether staging holds every disc of the release, tagged and named as `tag` leaves it."""
+    try:
+        _plan(release, discs, Path(), resumed=False)
+    except ImportFailed:
+        return False
+    return True
+
+
+def import_release(
+    config: Config,
+    connection: sqlite3.Connection,
+    discogs_id: int,
+    *,
+    add_to_collection: Callable[[int], None],
+    confirm: Callable[[str], bool],
+    echo: Callable[[str], None],
+    force: bool = False,
+    yes: bool = False,
+    collection_answer: bool | None = None,
+) -> Path:
+    """Move the release into the archive, record it and delete its staging directory.
+
+    If it is not in the cached collection, `collection_answer` says whether to add it. Without
+    one, `confirm` is asked, unless `yes`, which does not add.
+    """
+    release = accepted_review(connection, discogs_id)
+    if release is None or document_problems(release):
+        raise ImportFailed(f"No accepted review. Run `spindle tag {discogs_id}` first.")
+    discs = staged_discs(config, discogs_id)
+    # Without this an unmounted disk would be silently written around.
+    if not config.archive_dir.is_dir():
+        raise ImportFailed(f"No archive directory at {config.archive_dir}")
+
+    relative = release_dir(release)
+    target = config.archive_dir / relative
+    resumed = _marked_target(config, discogs_id) == relative.as_posix()
+    files = _plan(release, discs, config.archive_dir, resumed=resumed)
+    _refuse_to_overwrite(config, connection, discogs_id, target, files, resumed, force)
+
+    staging = release_directory(config, discogs_id)
+    marker = staging / IMPORT_MARKER
+    marker.write_text(json.dumps({"target": relative.as_posix()}) + "\n", encoding="utf-8")
+    cover = _File(staging / COVER_NAME, target / COVER_NAME)
+    _move_all(target, [*files, cover] if cover.source.is_file() else files)
+
+    _record(connection, release, relative.as_posix())
+    _delete_staging(staging, echo)
+    echo(f"Imported to {target}")
+    _offer_collection(
+        connection,
+        discogs_id,
+        add_to_collection=add_to_collection,
+        confirm=confirm,
+        echo=echo,
+        answer=False if yes and collection_answer is None else collection_answer,
+    )
+    return target
+
+
+def _marked_target(config: Config, discogs_id: int) -> str | None:
+    directory = release_directory(config, discogs_id)
+    marker = directory / IMPORT_MARKER
+    try:
+        started = marker.stat().st_mtime_ns
+        target = json.loads(marker.read_text(encoding="utf-8"))["target"]
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return None
+    # A disc ripped again since then makes the marker describe something else.
+    if any(wav.stat().st_mtime_ns > started for wav in directory.glob("CD*/*.wav")):
+        return None
+    return target
+
+
+def _plan(
+    release: Release, discs: list[StagedDisc], archive_dir: Path, *, resumed: bool
+) -> list[_File]:
+    """Where each staged FLAC goes. Fails unless every disc of the release is there and tagged."""
+    discogs_id = release.discogs_id
+    staged = {disc.number: disc for disc in discs}
+    extra = sorted(set(staged) - {disc.number for disc in release.discs})
+    if extra:
+        # Deleting staging afterwards would lose these rips.
+        names = ", ".join(f"CD{number}" for number in extra)
+        raise ImportFailed(
+            f"Staging holds {names}, which the release does not list. "
+            f"Run `spindle tag {discogs_id} --review`."
+        )
+    for disc in release.discs:
+        if disc.number not in staged or not staged[disc.number].complete:
+            raise ImportFailed(
+                f"CD{disc.number} is not ripped: run `spindle rip {discogs_id} --disc "
+                f"{disc.number}`."
+            )
+    files = []
+    for disc in release.discs:
+        found = staged[disc.number]
+        untagged = ImportFailed(
+            f"CD{disc.number} is not tagged as reviewed: run `spindle tag {discogs_id}`."
+        )
+        if len(found.tracks) != len(disc.tracks):
+            raise untagged
+        for track, staged_track in zip(disc.tracks, found.tracks, strict=True):
+            source = found.directory / track_filename(track)
+            destination = archive_dir / track_path(release, disc, track)
+            if any(flac != source for flac in staged_track.flacs):
+                raise untagged
+            present = source if source.is_file() else destination if resumed else None
+            if present is None or not _has_tags(present, track_tags(release, disc, track)):
+                raise untagged
+            files.append(_File(source, destination))
+    return files
+
+
+def _has_tags(path: Path, wanted: dict[str, str]) -> bool:
+    if not path.is_file():
+        return False
+    tags = FLAC(path).tags
+    return tags is not None and sorted((key.upper(), value) for key, value in tags) == sorted(
+        wanted.items()
+    )
+
+
+def _refuse_to_overwrite(
+    config: Config,
+    connection: sqlite3.Connection,
+    discogs_id: int,
+    target: Path,
+    files: list[_File],
+    resumed: bool,
+    force: bool,
+) -> None:
+    ours = {file.destination for file in files if resumed and _already_moved(file)}
+    occupied = target.is_dir() and any(
+        path.suffix.lower() == ".flac" and path.is_file() and path not in ours
+        for path in target.rglob("*")
+    )
+    if occupied and not force:
+        raise ImportFailed(f"{target} already holds FLAC files. Use --force to import into it.")
+    row = db.get_release_by_discogs_id(connection, discogs_id)
+    if row is not None and row.path is not None:
+        recorded = config.archive_dir / row.path
+        if recorded != target and recorded.is_dir() and holds_flac(recorded) and not force:
+            raise ImportFailed(
+                f"The release is already in the archive at {recorded}. "
+                f"Use --force to import another copy to {target}."
+            )
+
+
+def _already_moved(file: _File) -> bool:
+    """Whether a resumed import has put this file in place, wholly or by copying."""
+    if not file.source.is_file():
+        return True
+    return file.destination.is_file() and filecmp.cmp(file.source, file.destination, shallow=False)
+
+
+def _move_all(target: Path, files: list[_File]) -> None:
+    label = target.parent
+    if not label.is_dir():
+        label.mkdir()
+        label.chmod(DIRECTORY_MODE)  # an existing label directory is left as it is
+    for directory in dict.fromkeys([target, *(file.destination.parent for file in files)]):
+        directory.mkdir(exist_ok=True)
+        directory.chmod(DIRECTORY_MODE)
+    for file in files:
+        if file.source.is_file():
+            _move(file.source, file.destination)
+        file.destination.chmod(FILE_MODE)
+
+
+def _move(source: Path, destination: Path) -> None:
+    try:
+        source.replace(destination)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        # Another filesystem. The copy takes its name only once it is complete and on disk.
+        partial = destination.with_name(destination.name + ".partial")
+        try:
+            shutil.copy2(source, partial)
+            with partial.open("rb") as file:
+                os.fsync(file.fileno())
+            partial.replace(destination)
+        finally:
+            partial.unlink(missing_ok=True)
+        source.unlink()
+
+
+def _record(connection: sqlite3.Connection, release: Release, path: str) -> None:
+    with db.transaction(connection):
+        row = db.get_release_by_discogs_id(connection, release.discogs_id) or db.ReleaseRow(
+            discogs_id=release.discogs_id
+        )
+        # Another row for this directory, such as an unmatched placeholder, gives way. One with
+        # rip results is kept, but no longer points here.
+        holder = db.get_release_by_path(connection, path)
+        if holder is not None and holder.id != row.id:
+            if db.list_discs(connection, holder.id):
+                db.upsert_release(connection, replace(holder, path=None, state=db.State.STAGING))
+            else:
+                db.delete_release(connection, holder.id)
+        db.upsert_release(
+            connection,
+            replace(
+                row,
+                path=path,
+                origin=db.Origin.CD,
+                state=db.State.PRESENT,
+                match_method=db.MatchMethod.RIP,
+                match_explanation=None,
+                master_id=release.master_id,
+                label=release.label or NO_LABEL,
+                catno=clean_catno(release.catno),
+                album_artist=release.album_artist,
+                title=release.title,
+                year=release.year,
+            ),
+        )
+
+
+def _delete_staging(staging: Path, echo: Callable[[str], None]) -> None:
+    # Renamed first, so that an interrupted deletion cannot leave what looks like work to do.
+    doomed = staging.with_name(f"{staging.name}.imported")
+    try:
+        if doomed.exists():
+            shutil.rmtree(doomed)
+        staging.rename(doomed)
+        shutil.rmtree(doomed)
+    except OSError as error:
+        # The import itself has succeeded.
+        echo(f"Warning: could not delete all of staging: {error}")
+        with contextlib.suppress(OSError):
+            (staging / IMPORT_MARKER).unlink()
+
+
+def _offer_collection(
+    connection: sqlite3.Connection,
+    discogs_id: int,
+    *,
+    add_to_collection: Callable[[int], None],
+    confirm: Callable[[str], bool],
+    echo: Callable[[str], None],
+    answer: bool | None,
+) -> None:
+    if db.get_collection_item(connection, discogs_id) is not None:
+        return
+    if answer is None:
+        answer = confirm("It is not in your Discogs collection. Add it?")
+    if not answer:
+        return
+    try:
+        add_to_collection(discogs_id)
+    except DiscogsError as error:
+        echo(f"Warning: could not add it to your Discogs collection: {error}")
+    else:
+        echo("Added to your Discogs collection.")

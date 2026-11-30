@@ -54,9 +54,11 @@ Rules:
 - Track numbers are two digits, zero padded, and restart at 01 on each disc.
 - Multi-disc releases use `CD1`, `CD2`, ... with no padding. `cover.jpg` sits at the release level.
 - In paths only, each of `/ : ? * " < > | \` is replaced by a single space, and the surrounding
-  spaces are **not** collapsed: `Zombi 2 / Un Gatto` becomes `Zombi 2   Un Gatto`. Trailing dots and
-  spaces on a path component are stripped. Everything else, including Unicode, is kept. Tags keep
-  the original text.
+  spaces are **not** collapsed: `Zombi 2 / Un Gatto` becomes `Zombi 2   Un Gatto`. Trailing spaces
+  on a path component are stripped; trailing dots are not. Everything else, including Unicode, is
+  kept. Tags keep the original text.
+- A label is otherwise kept exactly as Discogs gives it, so `diametric.` stays `diametric.`. A
+  label of exactly `.` or `..` is treated as no label.
 - No automatic case changes. An older tool title-cased names, giving `Dj Stingray`; do not do that.
 - New files are mode `644` and directories `755`.
 

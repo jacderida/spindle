@@ -108,7 +108,7 @@ def rip_disc(
     lookup = verifier.lookup(toc)
     if lookup.warning:
         echo(f"Warning: {lookup.warning}")
-    echo(_describe(lookup))
+    echo(describe_lookup(lookup))
 
     directory.mkdir(parents=True, exist_ok=True)
     _remove_passes(directory)
@@ -149,7 +149,7 @@ def checksum(path: Path, sectors: int) -> int:
     return crc
 
 
-def _describe(lookup: DiscLookup) -> str:
+def describe_lookup(lookup: DiscLookup) -> str:
     if not lookup.known:
         return "AccurateRip: unknown disc, two passes needed"
     # Several entries can come from one pressing: v1 and v2 checksums are submitted separately.

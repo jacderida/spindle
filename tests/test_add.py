@@ -1,0 +1,317 @@
+"""`spindle add` end to end. The drive, cdparanoia, flac, eject, the editor, Discogs and
+AccurateRip are all fakes, and everything lives in a temporary directory.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import Iterator, Sequence
+from contextlib import closing
+from pathlib import Path
+
+import discid
+import httpx
+import pytest
+import respx
+from conftest import SILENCE
+from test_rip import FakeDrive
+from typer.testing import CliRunner, Result
+
+from spindle import accuraterip, cli, db, tools
+from spindle.discogs import BASE_URL
+
+RELEASE = 123
+JPEG = b"\xff\xd8\xff\xe0 not really a picture"
+COVER_URL = "https://i.discogs.com/cover.jpg"
+COLLECTION_URL = f"{BASE_URL}/users/owner/collection/folders/1/releases/{RELEASE}"
+TARGET = "Label/[L 1] Artist - Title (2000)"
+
+
+def release_json(*positions: str) -> dict:
+    return {
+        "id": RELEASE,
+        "title": "Title",
+        "artists": [{"name": "Artist"}],
+        "labels": [{"name": "Label", "catno": "L 1"}],
+        "year": 2000,
+        "tracklist": [
+            {"position": position, "type_": "track", "title": f"Song {position}"}
+            for position in positions
+        ],
+        "images": [{"type": "primary", "uri": COVER_URL}],
+    }
+
+
+class World:
+    """Everything outside spindle, recording what happens in the order it happens."""
+
+    def __init__(self, root: Path) -> None:
+        self.archive = root / "archive"
+        self.staging = root / "staging"
+        self.database = root / "spindle.db"
+        self.drive = FakeDrive()
+        self.events: list[str] = []
+        self.answers: list[str] = []  # to prompts
+        self.confirms: list[bool] = []  # to yes or no questions
+        self.edit = lambda text: pytest.fail("the editor was opened")
+
+    def run(self, args: Sequence[str | Path], **kwargs) -> subprocess.CompletedProcess[str]:
+        command = [str(arg) for arg in args]
+        done = subprocess.CompletedProcess(command, 0, "", "")
+        if command[0] == "cdparanoia":
+            self.events.append("query" if "-Q" in command else "rip")
+            return self.drive.run(args, **kwargs)
+        self.events.append(command[0])
+        if command[0] == "flac":
+            output, wav = Path(command[-2]), Path(command[-1])
+            shutil.copyfile(SILENCE, output)
+            os.utime(output, ns=(wav.stat().st_mtime_ns,) * 2)
+        else:
+            assert command[0] == "eject"
+        return done
+
+    def ask(self, prompt: str) -> str:
+        self.events.append(f"ask: {prompt}")
+        return self.answers.pop(0)
+
+    def confirm(self, question: str) -> bool:
+        self.events.append(f"confirm: {question}")
+        return self.confirms.pop(0)
+
+    def editor(self, path: Path) -> None:
+        self.events.append("edit")
+        path.write_text(self.edit(path.read_text()))
+
+    def add(self, *args: str, code: int = 0) -> Result:
+        result = CliRunner().invoke(cli.app, ["add", *(args or ("--id", str(RELEASE)))])
+        assert result.exit_code == code, result.output
+        return result
+
+    def asked(self) -> list[str]:
+        return [e for e in self.events if e.startswith(("ask", "confirm", "edit"))]
+
+    def archived(self) -> list[str]:
+        return sorted(
+            p.relative_to(self.archive).as_posix() for p in self.archive.rglob("*") if p.is_file()
+        )
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    world = World(tmp_path)
+    world.archive.mkdir()
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'archive_dir = "{world.archive}"\nstaging_dir = "{world.staging}"\n'
+        f'database = "{world.database}"\ndevice = "/dev/fake"\n'
+    )
+    monkeypatch.setenv("SPINDLE_CONFIG", str(config))
+    monkeypatch.setenv("DISCOGS_TOKEN", "secret-token")
+    monkeypatch.setattr(discid, "read", world.drive.read)
+    monkeypatch.setattr(tools, "read_drive_toc", world.drive.read_drive_toc)
+    monkeypatch.setattr(tools, "run", world.run)
+    monkeypatch.setattr(tools, "edit_file", world.editor)
+    monkeypatch.setattr(cli, "_ask", world.ask)
+    monkeypatch.setattr(cli, "_confirm", world.confirm)
+    return world
+
+
+@pytest.fixture
+def web() -> Iterator[respx.MockRouter]:
+    with respx.mock(assert_all_called=False) as router:
+        router.get(f"{BASE_URL}/releases/{RELEASE}").respond(json=release_json("1", "2", "3"))
+        router.get(f"{BASE_URL}/oauth/identity").respond(json={"username": "owner"})
+        router.post(COLLECTION_URL, name="collect").respond(201, json={})
+        router.get(COVER_URL, name="cover").respond(content=JPEG)
+        router.get(url__startswith=accuraterip.BASE_URL, name="accuraterip").respond(404)
+        yield router
+
+
+def test_single_disc(world: World, web: respx.MockRouter) -> None:
+    world.answers = ["a"]
+    world.confirms = [True]
+    result = world.add()
+
+    assert world.archived() == [
+        f"{TARGET}/01 - Song 1.flac",
+        f"{TARGET}/02 - Song 2.flac",
+        f"{TARGET}/03 - Song 3.flac",
+        f"{TARGET}/cover.jpg",
+    ]
+    assert "AccurateRip: unknown disc, two passes needed" in result.output
+    # Every question comes before the first track is ripped. Only the table of contents is read
+    # before them.
+    first_rip = world.events.index("rip")
+    questions = world.asked()
+    assert len(questions) == 2
+    assert questions == [e for e in world.events[:first_rip] if e != "query"]
+    assert "Add it" in questions[1]
+    assert world.events[-1] == "eject"
+    assert web["collect"].call_count == 1
+    assert web["accuraterip"].call_count == 1
+    assert list(world.staging.iterdir()) == []
+    with closing(db.connect(world.database)) as connection:
+        row = db.get_release_by_discogs_id(connection, RELEASE)
+    assert (row.path, row.origin, row.state) == (TARGET, "cd", "present")
+
+    world.events.clear()
+    assert "present" in world.add(code=1).output
+    assert world.events == []
+
+
+def test_track_count_mismatch_is_edited_before_ripping(world: World, web: respx.MockRouter) -> None:
+    web.get(f"{BASE_URL}/releases/{RELEASE}").respond(json=release_json("1", "2", "3", "4"))
+    row = '\n[[disc.track]]\nnumber = 4\nartist = "Artist"\ntitle = "Song 4"\n'
+    world.edit = lambda text: text.replace(row, "")
+    world.answers = ["a"]
+    world.confirms = [False]
+    result = world.add()
+    assert "Disc 1 has 3 audio tracks" in result.output
+    assert world.events.index("edit") < world.events.index("rip")
+    assert len(world.archived()) == 4
+    assert web["collect"].call_count == 0
+
+
+def test_two_discs(world: World, web: respx.MockRouter) -> None:
+    web.get(f"{BASE_URL}/releases/{RELEASE}").respond(json=release_json("1-1", "1-2", "2-1", "2-2"))
+    world.drive.tracks = 2
+    world.answers = ["a"]
+    world.confirms = [True]
+    first = world.add()
+    assert f"spindle add --id {RELEASE} --disc 2" in first.output
+    assert world.events[-1] == "eject"
+    assert "flac" not in world.events
+    assert world.archived() == []
+
+    world.events.clear()
+    second = world.add("--id", str(RELEASE), "--disc", "2")
+    assert "Using the accepted review" in second.output
+    assert world.asked() == []
+    assert [name for name in world.archived() if "CD2" in name] == [
+        f"{TARGET}/CD2/01 - Song 2-1.flac",
+        f"{TARGET}/CD2/02 - Song 2-2.flac",
+    ]
+    assert web["collect"].call_count == 1  # the answer given with disc 1
+
+
+def test_resume_after_a_failure_in_tag(world: World, web: respx.MockRouter) -> None:
+    web["cover"].side_effect = [httpx.Response(404), httpx.Response(200, content=JPEG)]
+    world.answers = ["a"]
+    world.confirms = [True]
+    failed = world.add(code=1)
+    assert f"spindle add --id {RELEASE} --resume" in failed.output
+    assert (world.staging / str(RELEASE) / "CD1" / "01.wav").is_file()
+    assert world.archived() == []
+
+    again = world.add(code=1)
+    assert "already ripped" in again.output
+
+    world.events.clear()
+    world.add("--id", str(RELEASE), "--resume")
+    assert "rip" not in world.events
+    assert world.asked() == []
+    assert len(world.archived()) == 4
+    assert web["collect"].call_count == 1
+
+    assert "already imported" in world.add("--id", str(RELEASE), "--resume").output
+
+
+def test_resume_without_a_review_runs_it(world: World, web: respx.MockRouter) -> None:
+    rip = CliRunner().invoke(cli.app, ["rip", str(RELEASE)])
+    assert rip.exit_code == 0, rip.output
+    world.events.clear()
+    world.answers = ["a"]
+    world.confirms = [False]
+    world.add("--id", str(RELEASE), "--resume")
+    assert len(world.asked()) == 2
+    assert world.events.index("flac") > world.events.index(world.asked()[-1])
+    assert len(world.archived()) == 4
+
+
+def test_resume_finishes_an_interrupted_import(
+    world: World, web: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = db.upsert_release
+
+    def fail_when_recording(connection, row):
+        if row.path is not None:
+            raise OSError("database went away")
+        return record(connection, row)
+
+    monkeypatch.setattr(db, "upsert_release", fail_when_recording)
+    world.answers = ["a"]
+    world.confirms = [False]
+    world.add(code=1)
+    monkeypatch.setattr(db, "upsert_release", record)
+    world.events.clear()
+    world.add("--id", str(RELEASE), "--resume")
+    assert world.events == ["eject"]
+    assert len(world.archived()) == 4
+
+
+def test_quitting_the_review_rips_nothing(world: World, web: respx.MockRouter) -> None:
+    world.answers = ["q"]
+    result = world.add(code=1)
+    assert f"spindle add --id {RELEASE} --disc 1" in result.output
+    assert "rip" not in world.events
+
+
+def test_other_pressing_can_be_declined(world: World, web: respx.MockRouter) -> None:
+    web.get(f"{BASE_URL}/releases/{RELEASE}").respond(
+        json=release_json("1", "2", "3") | {"master_id": 50}
+    )
+    web.get(f"{BASE_URL}/masters/50").respond(json={"year": 1999})
+    (world.archive / "Label" / "other").mkdir(parents=True)
+    with closing(db.connect(world.database)) as connection:
+        db.upsert_release(connection, db.ReleaseRow(discogs_id=9, master_id=50, path="Label/other"))
+    world.confirms = [False]
+    result = world.add(code=1)
+    assert "other-pressing" in result.output
+    assert world.events == ["confirm: Continue anyway?"]
+
+
+def test_a_differently_named_placeholder_is_reported(world: World, web: respx.MockRouter) -> None:
+    (world.archive / "Label" / "old name").mkdir(parents=True)
+    with closing(db.connect(world.database)) as connection:
+        db.upsert_release(
+            connection,
+            db.ReleaseRow(discogs_id=RELEASE, path="Label/old name", state=db.State.PLACEHOLDER),
+        )
+    world.answers = ["a"]
+    world.confirms = [False]
+    result = world.add()
+    assert "placeholder found, filling it" in result.output
+    assert "named differently" in result.output
+    assert len(world.archived()) == 4
+
+
+@pytest.mark.parametrize("option", [["--barcode", "5 021603 000303"], ["--catno", "L 1"]])
+def test_search_result_must_be_chosen(
+    world: World, web: respx.MockRouter, option: list[str]
+) -> None:
+    web.get(f"{BASE_URL}/database/search").respond(
+        json={"results": [{"id": RELEASE, "title": "Artist - Title"}], "pagination": {"pages": 1}}
+    )
+    world.answers = ["", "2", "1", "a"]
+    world.confirms = [False]
+    world.add(*option)
+    assert len([e for e in world.events if "Release number" in e]) == 3
+    assert len(world.archived()) == 4
+
+
+def test_the_collection_answer_is_kept_in_staging(world: World, web: respx.MockRouter) -> None:
+    web.get(f"{BASE_URL}/releases/{RELEASE}").respond(json=release_json("1-1", "1-2", "2-1", "2-2"))
+    world.drive.tracks = 2
+    world.answers = ["a"]
+    world.confirms = [True]
+    world.add()
+    stored = world.staging / str(RELEASE) / "add.json"
+    assert json.loads(stored.read_text()) == {"add_to_collection": True}
+
+
+@pytest.mark.parametrize("args", [[], ["--id", "1", "--catno", "L 1"]])
+def test_exactly_one_identifier(args: list[str]) -> None:
+    result = CliRunner().invoke(cli.app, ["add", *args])
+    assert result.exit_code == 2
+    assert "exactly one" in result.output

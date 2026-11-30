@@ -330,6 +330,11 @@ def list_releases(connection: sqlite3.Connection) -> list[ReleaseRow]:
     return _all(connection, ReleaseRow, "SELECT * FROM releases ORDER BY id")
 
 
+def delete_release(connection: sqlite3.Connection, release_id: int) -> None:
+    """Delete a release row. It must have no discs."""
+    connection.execute("DELETE FROM releases WHERE id = ?", (release_id,))
+
+
 def save_review(connection: sqlite3.Connection, row: ReleaseRow, review_toml: str) -> ReleaseRow:
     """Store a review document the user has just accepted on a release row, new or existing."""
     with transaction(connection):
