@@ -30,6 +30,7 @@ class Origin(StrEnum):
 class State(StrEnum):
     PRESENT = "present"
     PLACEHOLDER = "placeholder"
+    STAGING = "staging"  # ripped or being worked on, not yet in the archive
 
 
 class MatchMethod(StrEnum):
@@ -328,7 +329,12 @@ def list_releases(connection: sqlite3.Connection) -> list[ReleaseRow]:
 
 
 def upsert_disc(connection: sqlite3.Connection, row: DiscRow) -> DiscRow:
-    """Insert or replace the disc with this release and number, and return it as stored."""
+    """Insert or replace the disc with this release and number, and return it as stored.
+
+    `ripped_at` is set to now if not given.
+    """
+    if row.ripped_at is None:
+        row = replace(row, ripped_at=_now(connection))
     _upsert(connection, "discs", row, ("release_id", "number"))
     stored = _one(
         connection,
@@ -359,6 +365,11 @@ def upsert_track(connection: sqlite3.Connection, row: TrackRow) -> TrackRow:
     )
     assert stored is not None
     return stored
+
+
+def delete_tracks(connection: sqlite3.Connection, disc_id: int) -> None:
+    """Forget a disc's tracks, so that a new rip leaves none of the old ones behind."""
+    connection.execute("DELETE FROM tracks WHERE disc_id = ?", (disc_id,))
 
 
 def list_tracks(connection: sqlite3.Connection, disc_id: int) -> list[TrackRow]:

@@ -12,7 +12,11 @@ from spindle.collection import sync_collection
 from spindle.config import ConfigError, load_config
 from spindle.discogs import DiscogsClient, DiscogsError
 from spindle.rebuild import rebuild as rebuild_database
+from spindle.rip import RipError, rip_disc
 from spindle.search import format_table, search_releases
+from spindle.toc import TocError
+from spindle.tools import ToolError
+from spindle.verify import NullVerifier
 
 
 def _typer(help: str) -> typer.Typer:
@@ -111,10 +115,54 @@ def check(release_id: ReleaseId) -> None:
 @app.command()
 def rip(
     release_id: ReleaseId,
-    disc: Annotated[int | None, typer.Option(help="Disc number.", min=1)] = None,
+    disc: Annotated[int, typer.Option(help="Disc number.", min=1)] = 1,
+    force: Annotated[bool, typer.Option("--force", help="Replace a completed rip.")] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes", help="Never ask: abort if a track cannot be ripped the same way twice."
+        ),
+    ] = False,
+    no_eject: Annotated[
+        bool,
+        typer.Option("--no-eject", help="Do not eject the disc. `rip` never ejects by itself."),
+    ] = False,
 ) -> None:
     """Rip and verify one disc into staging."""
-    _not_implemented()
+
+    def keep_unverified(track: int) -> bool:
+        if yes:
+            return False
+        return typer.confirm(
+            f"No two passes of track {track} agree. Keep it as unverified? (No abandons the disc.)",
+            default=False,
+        )
+
+    try:
+        config = load_config()
+        # The database is opened first, so that a bad path fails before the slow part.
+        with closing(db.connect(config.database)) as connection:
+            report = rip_disc(
+                config,
+                connection,
+                release_id,
+                disc,
+                verifier=NullVerifier(),
+                keep_unverified=keep_unverified,
+                echo=typer.echo,
+                force=force,
+            )
+    except (
+        ConfigError,
+        RipError,
+        TocError,
+        ToolError,
+        db.DatabaseError,
+        sqlite3.Error,
+        OSError,
+    ) as error:
+        _fail(str(error))
+    typer.echo(report.summary())
 
 
 @app.command()

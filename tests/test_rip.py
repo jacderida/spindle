@@ -1,0 +1,421 @@
+"""`spindle rip` with a fake drive: nothing here touches a real one or runs cdparanoia."""
+
+import json
+import sqlite3
+import subprocess
+import wave
+import zlib
+from collections.abc import Iterator
+from contextlib import closing
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+
+import discid
+import pytest
+from typer.testing import CliRunner
+
+from spindle import db, tools
+from spindle.cli import app
+from spindle.config import Config
+from spindle.rip import RipError, RipReport, rip_disc
+from spindle.toc import Toc, TocError
+from spindle.verify import DiscLookup, NullVerifier, TrackVerdict, Verifier
+
+SECTORS = 2  # per track, to keep the WAVs tiny
+RELEASE = 123
+
+
+def samples(track: int, variant: int = 0) -> bytes:
+    return bytes([track, variant]) * (SECTORS * 588 * 2)
+
+
+@dataclass
+class FakeDrive:
+    """Stands in for libdiscid, and for cdparanoia by replacing `tools.run`."""
+
+    tracks: int = 3
+    first_offset: int = 150
+    data_tracks: set[int] = field(default_factory=set)
+    # For a track, the variant of audio each successive rip of it gives; then variant 0.
+    variants: dict[int, list[int]] = field(default_factory=dict)
+    fail_track: int | None = None
+    short_track: int | None = None
+    calls: list[list[str]] = field(default_factory=list)
+
+    def read(self, device: str) -> SimpleNamespace:
+        tracks = [
+            SimpleNamespace(number=n, offset=self.first_offset + (n - 1) * SECTORS, sectors=SECTORS)
+            for n in range(1, self.tracks + 1)
+        ]
+        return SimpleNamespace(
+            tracks=tracks,
+            first_track_num=1,
+            last_track_num=self.tracks,
+            sectors=self.first_offset + self.tracks * SECTORS,
+            freedb_id="0a000b03",
+        )
+
+    def run(self, args, **kwargs) -> subprocess.CompletedProcess[str]:
+        command = [str(arg) for arg in args]
+        self.calls.append(command)
+        assert command[0] == "cdparanoia"
+        if "-Q" in command:
+            return subprocess.CompletedProcess(command, 0, "", self.query_output())
+        track, output = int(command[-2]), Path(command[-1])
+        if track == self.fail_track:
+            raise tools.ToolError("cdparanoia exited with status 1: scsi error")
+        queue = self.variants.get(track, [])
+        data = samples(track, queue.pop(0) if queue else 0)
+        if track == self.short_track:
+            data = data[:-4]
+        with wave.open(str(output), "wb") as file:
+            file.setnchannels(2)
+            file.setsampwidth(2)
+            file.setframerate(44100)
+            file.writeframes(data)
+        return subprocess.CompletedProcess(command, 0, "", f"ripped track {track}\n")
+
+    def query_output(self) -> str:
+        audio = [n for n in range(1, self.tracks + 1) if n not in self.data_tracks]
+        lines = ["", "Table of contents (audio tracks only):"]
+        lines += ["track        length               begin        copy pre ch", "=" * 59]
+        lines += [
+            f"{n:3}.  {SECTORS:7} [00:00.02]  {(n - 1) * SECTORS:7} [00:00.00]    no   no  2"
+            for n in audio
+        ]
+        lines.append(f"TOTAL {len(audio) * SECTORS:7} [00:00.06]    (audio only)")
+        return "\n".join(lines) + "\n"
+
+    def ripped(self) -> list[int]:
+        """The track of every rip made, in order."""
+        return [int(call[-2]) for call in self.calls if "-Q" not in call]
+
+
+@pytest.fixture
+def drive(monkeypatch: pytest.MonkeyPatch) -> FakeDrive:
+    drive = FakeDrive()
+    monkeypatch.setattr(discid, "read", drive.read)
+    monkeypatch.setattr(tools, "run", drive.run)
+    return drive
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> Config:
+    return Config(
+        path=tmp_path / "config.toml",
+        staging_dir=tmp_path / "staging",
+        database=tmp_path / "spindle.db",
+        device="/dev/fake",
+    )
+
+
+@pytest.fixture
+def connection(config: Config) -> Iterator[sqlite3.Connection]:
+    with closing(db.connect(config.database)) as connection:
+        yield connection
+
+
+@pytest.fixture
+def messages() -> list[str]:
+    return []
+
+
+@pytest.fixture
+def rip(config, connection, messages):
+    def run(
+        disc: int = 1,
+        *,
+        verifier: Verifier | None = None,
+        keep: bool = False,
+        force: bool = False,
+    ) -> RipReport:
+        return rip_disc(
+            config,
+            connection,
+            RELEASE,
+            disc,
+            verifier=verifier or NullVerifier(),
+            keep_unverified=lambda track: keep,
+            echo=messages.append,
+            force=force,
+        )
+
+    return run
+
+
+def disc_dir(config: Config, disc: int = 1) -> Path:
+    return config.staging_dir / str(RELEASE) / f"CD{disc}"
+
+
+def stored_tracks(connection: sqlite3.Connection) -> list[db.TrackRow]:
+    release = db.get_release_by_discogs_id(connection, RELEASE)
+    (disc,) = db.list_discs(connection, release.id)
+    return db.list_tracks(connection, disc.id)
+
+
+def read_json(config: Config, disc: int = 1) -> dict:
+    return json.loads((disc_dir(config, disc) / "rip.json").read_text())
+
+
+def test_clean_rip(drive, config, connection, rip, messages) -> None:
+    report = rip()
+
+    directory = disc_dir(config)
+    assert sorted(p.name for p in directory.iterdir()) == [
+        "01.wav",
+        "02.wav",
+        "03.wav",
+        "rip.json",
+    ]
+    assert messages[0] == "AccurateRip: unknown disc, two passes needed"
+    assert drive.ripped() == [1, 2, 3, 1, 2, 3]
+    assert drive.calls[1][:-1] == [
+        "cdparanoia",
+        "-d",
+        "/dev/fake",
+        "-O",
+        "6",
+        "-z",
+        "-w",
+        "1",
+    ]
+    assert "3 tracks, 3 self-verified" in report.summary()
+
+    document = read_json(config)
+    assert document["read_offset"] == 6
+    assert document["toc"]["freedb_id"] == "0a000b03"
+    assert [t["result"] for t in document["tracks"]] == ["self-verified"] * 3
+    assert document["tracks"][0]["crc32"] == zlib.crc32(samples(1))
+    assert "ripped track 3" in document["log"]
+    assert "Table of contents" in document["log"]
+
+    release = db.get_release_by_discogs_id(connection, RELEASE)
+    assert (release.state, release.origin, release.path) == (db.State.STAGING, db.Origin.CD, None)
+    (disc,) = db.list_discs(connection, release.id)
+    assert disc.number == 1
+    assert disc.cddb_id == "0a000b03"
+    assert disc.ripped_at
+    assert json.loads(disc.toc_json) == document["toc"]
+    assert disc.rip_log == document["log"]
+    tracks = stored_tracks(connection)
+    assert [t.result for t in tracks] == [db.TrackResult.SELF_VERIFIED] * 3
+    assert tracks[2].crc32_pass1 == tracks[2].crc32_pass2 == zlib.crc32(samples(3))
+
+
+@pytest.mark.parametrize("bad_pass", [0, 1])
+def test_differing_pass_is_ripped_again(drive, config, connection, rip, bad_pass) -> None:
+    drive.variants[3] = [0, 0]
+    drive.variants[3][bad_pass] = 1
+
+    rip()
+
+    assert drive.ripped() == [1, 2, 3, 1, 2, 3, 3]
+    track = read_json(config)["tracks"][2]
+    assert track["result"] == "self-verified"
+    assert track["crc32"] == zlib.crc32(samples(3))
+    assert len(track["crc32_passes"]) == 3
+    with wave.open(str(disc_dir(config) / "03.wav")) as file:
+        assert file.readframes(file.getnframes()) == samples(3)
+
+
+def test_never_agreeing_track_abandons_the_disc(drive, config, connection, rip) -> None:
+    drive.variants[2] = [1, 2, 3, 4, 5]
+
+    with pytest.raises(RipError, match="Track 2"):
+        rip()
+
+    assert drive.ripped().count(2) == 5
+    assert not (disc_dir(config) / "rip.json").exists()
+    assert "ripped track 2" in (disc_dir(config) / "rip.log").read_text()
+    assert db.get_release_by_discogs_id(connection, RELEASE) is None
+
+
+def test_never_agreeing_track_can_be_kept(drive, config, connection, rip) -> None:
+    drive.variants[2] = [1, 2, 3, 4, 5]
+
+    report = rip(keep=True)
+
+    assert "2 self-verified, 1 unverified" in report.summary()
+    assert stored_tracks(connection)[1].result is db.TrackResult.UNVERIFIED
+    track = read_json(config)["tracks"][1]
+    assert track["crc32"] == zlib.crc32(samples(2, 1))  # pass 1 is kept
+    with wave.open(str(disc_dir(config) / "02.wav")) as file:
+        assert file.readframes(file.getnframes()) == samples(2, 1)
+
+
+class AllVerified:
+    def lookup(self, toc: Toc) -> DiscLookup:
+        return DiscLookup(known=True, pressings=3, confidence=14)
+
+    def verify(self, toc: Toc, wavs: list[Path], lookup: DiscLookup) -> list[TrackVerdict]:
+        assert [wav.name for wav in wavs] == ["01.wav", "02.wav", "03.wav"]
+        return [
+            TrackVerdict(track=t.number, verified=True, ar_v1=1, ar_v2=2, confidence=14)
+            for t in toc.audio_tracks
+        ]
+
+
+def test_verified_tracks_take_one_pass(drive, connection, rip, messages) -> None:
+    rip(verifier=AllVerified())
+
+    assert drive.ripped() == [1, 2, 3]
+    assert messages[0] == "AccurateRip: known disc, 3 pressings, confidence up to 14"
+    track = stored_tracks(connection)[0]
+    assert (track.result, track.crc32_pass2) == (db.TrackResult.VERIFIED, None)
+    assert (track.ar_v1, track.ar_v2, track.ar_confidence) == (1, 2, 14)
+
+
+@pytest.mark.parametrize("data_track", [1, 3])
+def test_data_track_is_not_ripped(drive, config, connection, rip, data_track) -> None:
+    drive.data_tracks = {data_track}
+
+    rip()
+
+    audio = sorted({1, 2, 3} - {data_track})
+    assert drive.ripped() == audio * 2
+    assert [t.number for t in stored_tracks(connection)] == audio
+    toc = read_json(config)["toc"]
+    assert [t["audio"] for t in toc["tracks"]] == [n != data_track for n in (1, 2, 3)]
+
+
+def test_unreadable_query_output_stops(drive, rip, monkeypatch) -> None:
+    complete = drive.query_output()
+    # One track line is lost, so the lengths no longer add up to the total.
+    broken = "\n".join(line for line in complete.splitlines() if not line.startswith("  2."))
+    monkeypatch.setattr(drive, "query_output", lambda: broken)
+
+    with pytest.raises(TocError):
+        rip()
+    assert drive.ripped() == []
+
+
+def test_no_disc(drive, rip, monkeypatch) -> None:
+    def fail(device: str):
+        raise discid.DiscError("cannot read table of contents")
+
+    monkeypatch.setattr(discid, "read", fail)
+    with pytest.raises(TocError, match="cannot read table of contents"):
+        rip()
+
+
+@pytest.mark.parametrize(("offset", "warned"), [(150, False), (400, True)])
+def test_hidden_audio_warning(drive, rip, messages, offset, warned) -> None:
+    drive.first_offset = offset
+    rip()
+    assert any("hidden pre-track audio" in message for message in messages) is warned
+
+
+def test_second_disc(drive, config, connection, rip) -> None:
+    rip(disc=2)
+
+    assert (disc_dir(config, 2) / "01.wav").exists()
+    assert not disc_dir(config, 1).exists()
+    assert read_json(config, 2)["disc"] == 2
+    release = db.get_release_by_discogs_id(connection, RELEASE)
+    assert [d.number for d in db.list_discs(connection, release.id)] == [2]
+
+
+def test_failure_leaves_no_rip_json(drive, config, connection, rip) -> None:
+    drive.fail_track = 2
+
+    with pytest.raises(tools.ToolError):
+        rip()
+
+    assert drive.ripped() == [1, 2]
+    assert not (disc_dir(config) / "rip.json").exists()
+    assert not (disc_dir(config) / "01.wav").exists()
+    assert "scsi error" in (disc_dir(config) / "rip.log").read_text()
+    assert db.list_releases(connection) == []
+
+
+def test_short_file_stops_the_rip(drive, config, rip) -> None:
+    drive.short_track = 2
+
+    with pytest.raises(RipError, match="expected"):
+        rip()
+    assert not (disc_dir(config) / "rip.json").exists()
+
+
+def test_completed_rip_needs_force(drive, config, connection, rip) -> None:
+    rip()
+    stale = disc_dir(config) / "01.flac"
+    stale.touch()
+    calls = len(drive.calls)
+
+    with pytest.raises(RipError, match="--force"):
+        rip()
+    assert len(drive.calls) == calls
+
+    drive.tracks = 2
+    rip(force=True)
+    assert sorted(p.name for p in disc_dir(config).iterdir()) == ["01.wav", "02.wav", "rip.json"]
+    assert [t.number for t in stored_tracks(connection)] == [1, 2]
+
+
+def test_failed_forced_rip_keeps_the_old_one(drive, config, connection, rip) -> None:
+    rip()
+    before = (disc_dir(config) / "rip.json").read_text()
+    drive.fail_track = 2
+
+    with pytest.raises(tools.ToolError):
+        rip(force=True)
+
+    assert (disc_dir(config) / "rip.json").read_text() == before
+    assert (disc_dir(config) / "02.wav").exists()
+    assert len(stored_tracks(connection)) == 3
+
+
+def test_existing_release_row_is_not_changed(drive, connection, rip) -> None:
+    row = db.upsert_release(
+        connection,
+        db.ReleaseRow(discogs_id=RELEASE, path="L/r", state=db.State.PLACEHOLDER, title="T"),
+    )
+    rip()
+    assert db.get_release_by_discogs_id(connection, RELEASE) == row
+
+
+def use_config(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    config.path.write_text(
+        f'staging_dir = "{config.staging_dir}"\n'
+        f'database = "{config.database}"\n'
+        'device = "/dev/fake"\n'
+    )
+    monkeypatch.setenv("SPINDLE_CONFIG", str(config.path))
+
+
+@pytest.mark.parametrize(
+    ("args", "answer", "exit_code", "asked"),
+    [
+        (["--yes"], None, 1, False),
+        ([], "n\n", 1, True),
+        ([], "", 1, True),  # no terminal to answer
+        ([], "y\n", 0, True),
+    ],
+)
+def test_cli_unverifiable_track(drive, config, monkeypatch, args, answer, exit_code, asked) -> None:
+    use_config(config, monkeypatch)
+    drive.variants[1] = [1, 2, 3, 4, 5]
+
+    result = CliRunner().invoke(app, ["rip", str(RELEASE), *args], input=answer)
+
+    assert result.exit_code == exit_code, result.output
+    assert ("Keep it as unverified?" in result.output) is asked
+    assert (disc_dir(config) / "rip.json").exists() is (exit_code == 0)
+
+
+def test_cli_rip_never_ejects(drive, config, monkeypatch) -> None:
+    use_config(config, monkeypatch)
+
+    result = CliRunner().invoke(app, ["rip", str(RELEASE), "--disc", "2", "--no-eject"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[-1].startswith("Disc 2 ripped: 3 tracks")
+    assert {call[0] for call in drive.calls} == {"cdparanoia"}
+
+
+def test_eject(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    monkeypatch.setattr(tools, "run", lambda args: calls.append(args))
+    tools.eject("/dev/fake")
+    assert calls == [["eject", "/dev/fake"]]
