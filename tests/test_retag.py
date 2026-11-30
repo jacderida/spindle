@@ -13,6 +13,7 @@ from spindle import db
 from spindle.config import Config
 from spindle.model import Disc, Release, Track
 from spindle.retag import RetagError, retag_release
+from spindle.review import ReviewAborted
 
 RELEASE = 777
 OLD = "Dj Records/[DJ 1] Dj Stingray - Aqua Team (2000)"
@@ -275,16 +276,70 @@ def test_refuses_to_overwrite_an_existing_file(harness: Harness) -> None:
         harness.retag()
 
 
+def unmatched(harness: Harness) -> list[Path]:
+    """Two untagged files, and the row `db rebuild` or the backfill would leave: no ID."""
+    files = [harness.flac("01 - One.flac"), harness.flac("02 - Two.flac")]
+    db.upsert_release(
+        harness.connection, db.ReleaseRow(path=OLD, origin=db.Origin.DIGITAL, label="Dj Records")
+    )
+    return files
+
+
 def test_declining_changes_nothing(harness: Harness) -> None:
-    files = harness.tagged("One", "Two")
+    files = unmatched(harness)
     harness.fetched = release("One", "Second")
     harness.confirmations = [False]
     before = [path.read_bytes() for path in files]
+    rows = db.list_releases(harness.connection)
 
-    with pytest.raises(RetagError, match="Nothing was written"):
-        harness.retag()
+    with pytest.raises(RetagError, match="Nothing was written, including the review"):
+        harness.retag(discogs_id=RELEASE)
 
     assert [path.read_bytes() for path in files] == before
+    assert db.list_releases(harness.connection) == rows
+    assert rows[0].discogs_id is None
+
+
+def test_quitting_the_review_leaves_the_row_unchanged(harness: Harness) -> None:
+    files = unmatched(harness)
+    harness.answers = ["q"]
+    before = [path.read_bytes() for path in files]
+    rows = db.list_releases(harness.connection)
+
+    with pytest.raises(ReviewAborted):
+        harness.retag(discogs_id=RELEASE)
+
+    assert [path.read_bytes() for path in files] == before
+    assert db.list_releases(harness.connection) == rows
+
+
+def test_declining_keeps_an_earlier_review(harness: Harness) -> None:
+    harness.tagged("One", "Two")
+    harness.answers = ["a"]
+    harness.retag()  # accepted and written once
+    rows = db.list_releases(harness.connection)
+    harness.answers = ["e", "a"]
+    harness.edits = [fix_names]
+    harness.confirmations = [False]
+
+    with pytest.raises(RetagError):
+        harness.retag()
+
+    # The edited review is discarded along with everything else.
+    assert db.list_releases(harness.connection) == rows
+    assert "DJ Stingray" not in rows[0].review_toml
+
+
+def test_a_refused_overwrite_leaves_the_row_unchanged(harness: Harness) -> None:
+    unmatched(harness)
+    (harness.archive / OLD / "02 - Second.flac").mkdir()
+    harness.fetched = release("One", "Second")
+    rows = db.list_releases(harness.connection)
+
+    with pytest.raises(RetagError, match="already exists"):
+        harness.retag(discogs_id=RELEASE)
+
+    assert db.list_releases(harness.connection) == rows
 
 
 def test_ambiguous_track_numbers_stop(harness: Harness) -> None:

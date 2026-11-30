@@ -1,8 +1,9 @@
 """Reviewing, retagging and renaming one release already in the archive: `spindle retag`.
 
-Nothing is written until the review is accepted and the renames are confirmed. Tags are written
-before files move, so an interruption leaves correct tags under old names, and running `retag`
-again finishes the job.
+Nothing is written, to the files or the database, until the review is accepted and the renames are
+confirmed: the ID put on the release's row and the accepted review are kept in a transaction that
+is rolled back if the user stops. Tags are written before files move, so an interruption after
+confirmation leaves correct tags under old names, and running `retag` again finishes the job.
 """
 
 import re
@@ -62,9 +63,50 @@ def retag_release(
         raise RetagError(f"Cannot read tags: {scanned.tag_error}")
 
     discogs_id, method = _discogs_id(connection, scanned, discogs_id, ask)
-    # The review saves itself to the row holding this ID, so that must be this release's row.
-    row = _claim(connection, scanned, discogs_id, method)
+    # Everything up to the confirmation is undone if the user stops, or anything fails. The review
+    # saves itself inside this transaction too.
+    with db.transaction(connection):
+        # The review saves itself to the row holding this ID, so that must be this release's row.
+        row = _claim(connection, scanned, discogs_id, method)
+        release, files, target, renames, picture = _prepare(
+            archive_dir,
+            scanned,
+            connection=connection,
+            discogs_id=discogs_id,
+            fetch=fetch,
+            download=download,
+            editor=editor,
+            ask=ask,
+            echo=echo,
+            cover=cover,
+        )
+        if not confirm("Write the tags" + (" and rename" if renames else "") + "?"):
+            raise RetagError("Stopped. Nothing was written, including the review.")
+    # Committed: the files are about to carry this ID and review, so the row must too.
 
+    write_tags(release, files, picture, keep_pictures=not cover)
+    if picture is not None:
+        (scanned.path / COVER_NAME).write_bytes(picture)
+    _rename(scanned.path, target, renames)
+    _record(connection, row, release, target.relative_to(archive_dir).as_posix())
+    echo(f"Retagged {target}")
+    return target
+
+
+def _prepare(
+    archive_dir: Path,
+    scanned: ScannedRelease,
+    *,
+    connection: sqlite3.Connection,
+    discogs_id: int,
+    fetch: Callable[[int], Release],
+    download: Callable[[str], bytes],
+    editor: Editor,
+    ask: Ask,
+    echo: Echo,
+    cover: bool,
+) -> tuple[Release, dict[TrackKey, Path], Path, list[Rename], bytes | None]:
+    """Review the release and plan its renames, showing them. Changes no file."""
     shape = {number: len(files) for number, files in scanned.discs.items()}
     release = review_release(
         discogs_id,
@@ -76,7 +118,6 @@ def retag_release(
         ask=ask,
         echo=echo,
     )
-
     files = map_files(scanned, release)
     target = archive_dir / release_dir(release)
     renames = _plan(scanned, release, files, target)
@@ -90,16 +131,7 @@ def retag_release(
             echo(f"    -> {_shown(archive_dir, rename.destination)}")
     else:
         echo("Every name is already right.")
-    if not confirm("Write the tags" + (" and rename" if renames else "") + "?"):
-        raise RetagError("Stopped. Nothing was written.")
-
-    write_tags(release, files, picture, keep_pictures=not cover)
-    if picture is not None:
-        (scanned.path / COVER_NAME).write_bytes(picture)
-    _rename(scanned.path, target, renames)
-    _record(connection, row, release, target.relative_to(archive_dir).as_posix())
-    echo(f"Retagged {target}")
-    return target
+    return release, files, target, renames, picture
 
 
 def _scanned(archive_dir: Path, path: Path) -> ScannedRelease:
