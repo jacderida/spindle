@@ -78,6 +78,7 @@ Discs by verification:
   verified: 1
   self-verified: 1
   unverified: 1
+Rip times (median): none recorded yet
 Work in progress:
   5 A - T: ripped CD1; next: encode
 Empty placeholders: 1
@@ -87,6 +88,61 @@ Releases without a Discogs ID: 2 (match them with `spindle backfill`)
 """
     assert status() == expected
     assert "  4  [none] A - T4\n  6  [none] A - T6\n" in status("--missing")
+
+
+def timed_discs(root: Path, *discs: tuple[float, bool]) -> None:
+    """Add a release with one disc per `(seconds, two_passes)`, plus one disc with no time."""
+    with closing(db.connect(root / "spindle.db")) as connection:
+        release = db.upsert_release(connection, db.ReleaseRow(discogs_id=99, path="L/timed"))
+        for number, (seconds, two_passes) in enumerate(discs, 1):
+            disc = db.upsert_disc(
+                connection, db.DiscRow(release_id=release.id, number=number, seconds=seconds)
+            )
+            db.upsert_track(
+                connection,
+                db.TrackRow(
+                    disc_id=disc.id,
+                    number=1,
+                    crc32_pass1=1,
+                    crc32_pass2=2 if two_passes else None,
+                ),
+            )
+        db.upsert_disc(connection, db.DiscRow(release_id=release.id, number=len(discs) + 1))
+
+
+def rip_times(output: str) -> str:
+    (line,) = [line for line in output.splitlines() if line.startswith("Rip times")]
+    return line
+
+
+def test_no_rip_times_recorded(root: Path) -> None:
+    seed(root)  # its discs were ripped before times were recorded
+    assert rip_times(status()) == "Rip times (median): none recorded yet"
+
+
+def test_rip_time_medians(root: Path) -> None:
+    timed_discs(
+        root,
+        (724.0, False),
+        (600.0, False),
+        (900.0, False),
+        (1471.0, True),
+        (1500.0, True),
+    )
+    # The one-pass discs are 600, 724 and 900, so the median is the middle one.
+    assert rip_times(status()) == (
+        "Rip times (median): one pass 12m04s over 3 discs, two passes 24m46s over 2 discs"
+    )
+
+
+def test_an_even_number_of_discs_takes_the_middle_two(root: Path) -> None:
+    timed_discs(root, (60.0, False), (100.0, False), (140.0, False), (200.0, False))
+    assert rip_times(status()) == "Rip times (median): one pass 2m00s over 4 discs"
+
+
+def test_one_timed_disc(root: Path) -> None:
+    timed_discs(root, (90.0, True))
+    assert rip_times(status()) == "Rip times (median): two passes 1m30s over 1 disc"
 
 
 def test_reading_does_not_create_the_database(root: Path) -> None:

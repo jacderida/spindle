@@ -5,6 +5,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import time
 import wave
 import zlib
 from collections.abc import Iterator
@@ -51,6 +52,11 @@ class FakeDrive:
     fail_track: int | None = None
     short_track: int | None = None
     calls: list[list[str]] = field(default_factory=list)
+    # A clock that moves only when the drive is asked to do something, so the recorded times are
+    # exactly these. Ripping a track takes `delays`, or a second when it is not listed.
+    delays: dict[int, float] = field(default_factory=dict)
+    query_delay: float = 0.5
+    clock: float = 1000.0
 
     def read(self, device: str) -> SimpleNamespace:
         tracks = [
@@ -78,8 +84,10 @@ class FakeDrive:
         self.calls.append(command)
         assert command[0] == "cdparanoia"
         if "-Q" in command:
+            self.clock += self.query_delay
             return subprocess.CompletedProcess(command, 0, "", self.query_output())
         track, output = int(command[-2]), Path(command[-1])
+        self.clock += self.delays.get(track, 1.0)
         if track == self.fail_track:
             raise tools.ToolError("cdparanoia exited with status 1: scsi error")
         queue = self.variants.get(track, [])
@@ -116,6 +124,12 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> FakeDrive:
     monkeypatch.setattr(tools, "run", drive.run)
     monkeypatch.setattr(tools, "read_drive_toc", drive.read_drive_toc)
     return drive
+
+
+@pytest.fixture
+def clock(drive: FakeDrive, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make `time.monotonic` read the fake drive's clock, so the rip's timings are exact."""
+    monkeypatch.setattr(time, "monotonic", lambda: drive.clock)
 
 
 @pytest.fixture
@@ -180,6 +194,12 @@ def stored_tracks(connection: sqlite3.Connection) -> list[db.TrackRow]:
     return db.list_tracks(connection, disc.id)
 
 
+def stored_disc(connection: sqlite3.Connection, disc: int = 1) -> db.DiscRow:
+    release = db.get_release_by_discogs_id(connection, RELEASE)
+    (row,) = [row for row in db.list_discs(connection, release.id) if row.number == disc]
+    return row
+
+
 def read_json(config: Config, disc: int = 1) -> dict:
     return json.loads((disc_dir(config, disc) / "rip.json").read_text())
 
@@ -241,6 +261,7 @@ def test_differing_pass_is_ripped_again(drive, config, connection, rip, bad_pass
     assert track["result"] == "self-verified"
     assert track["crc32"] == zlib.crc32(samples(3))
     assert len(track["crc32_passes"]) == 3
+    assert len(track["seconds_passes"]) == 3  # every pass is timed, not just the first two
     with wave.open(str(disc_dir(config) / "03.wav")) as file:
         assert file.readframes(file.getnframes()) == samples(3)
 
@@ -290,6 +311,63 @@ def test_verified_tracks_take_one_pass(drive, connection, rip, messages) -> None
     track = stored_tracks(connection)[0]
     assert (track.result, track.crc32_pass2) == (db.TrackResult.VERIFIED, None)
     assert (track.ar_v1, track.ar_v2, track.ar_confidence) == (1, 2, 14)
+
+
+def test_one_pass_rip_records_the_times(drive, clock, config, connection, rip, messages) -> None:
+    drive.delays = {1: 61.0, 2: 90.0, 3: 120.0}
+
+    rip(verifier=AllVerified())
+
+    assert drive.ripped() == [1, 2, 3]
+    document = read_json(config)
+    assert [t["seconds_passes"] for t in document["tracks"]] == [[61.0], [90.0], [120.0]]
+    assert document["started_at"].endswith("Z")
+    assert document["seconds"] == 0.5 + 61.0 + 90.0 + 120.0
+
+    row = stored_disc(connection)
+    assert (row.started_at, row.seconds) == (document["started_at"], document["seconds"])
+    assert row.ripped_at >= row.started_at
+    tracks = stored_tracks(connection)
+    assert [(t.seconds_pass1, t.seconds_pass2) for t in tracks] == [
+        (61.0, None),
+        (90.0, None),
+        (120.0, None),
+    ]
+    assert "Track 1: pass 1 took 1m01s" in messages
+    assert messages[-1] == "Disc 1 took 4m32s in total"
+
+
+def test_two_pass_rip_records_both_passes(drive, clock, config, connection, rip) -> None:
+    drive.delays = {1: 10.0, 2: 20.0, 3: 30.0}
+
+    rip()  # an unknown disc, so every track is ripped twice
+
+    assert drive.ripped() == [1, 2, 3, 1, 2, 3]
+    document = read_json(config)
+    assert [t["seconds_passes"] for t in document["tracks"]] == [
+        [10.0, 10.0],
+        [20.0, 20.0],
+        [30.0, 30.0],
+    ]
+    tracks = stored_tracks(connection)
+    assert [(t.seconds_pass1, t.seconds_pass2) for t in tracks] == [
+        (10.0, 10.0),
+        (20.0, 20.0),
+        (30.0, 30.0),
+    ]
+
+
+def test_disc_total_is_more_than_its_tracks(drive, clock, config, connection, rip) -> None:
+    drive.delays = dict.fromkeys((1, 2, 3), 10.0)
+    drive.query_delay = 7.0  # time spent on the disc but outside any cdparanoia rip
+
+    rip(verifier=AllVerified())
+
+    document = read_json(config)
+    tracks_total = sum(sum(track["seconds_passes"]) for track in document["tracks"])
+    assert tracks_total == 30.0
+    assert document["seconds"] == 37.0
+    assert stored_disc(connection).seconds == 37.0
 
 
 @pytest.mark.parametrize("data_track", [1, 3])

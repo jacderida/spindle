@@ -91,6 +91,62 @@ def test_migration_keeps_rows_stored_before_review_acceptance_was_recorded(
     connection.close()
 
 
+def test_migration_keeps_rows_stored_before_rip_times_were_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner's database is at version 2 and full of rows; it must come up without losing any.
+
+    The rows go in with SQL, because at version 2 the repository functions would write columns the
+    table does not have yet.
+    """
+    path = tmp_path / "spindle.db"
+    every = list(db.MIGRATIONS)
+    monkeypatch.setattr(db, "MIGRATIONS", every[:2])
+    connection = db.connect(path)
+    assert pragma(connection, "user_version") == 2
+    connection.execute(
+        "INSERT INTO releases (discogs_id, path, label, catno, album_artist, title, origin, "
+        "state, created_at, updated_at) "
+        "VALUES (7, 'L/old', '', '', '', 'Old', 'cd', 'present', '', '')"
+    )
+    connection.execute(
+        "INSERT INTO discs (release_id, number, cddb_id, ripped_at) VALUES (1, 1, 'abc', 'then')"
+    )
+    connection.execute(
+        "INSERT INTO tracks (disc_id, number, crc32_pass1, result) VALUES (1, 1, 99, 'verified')"
+    )
+    connection.close()
+
+    monkeypatch.setattr(db, "MIGRATIONS", every)
+    connection = db.connect(path)
+    assert pragma(connection, "user_version") == len(every)
+    release = db.get_release_by_discogs_id(connection, 7)
+    assert (release.title, release.path) == ("Old", "L/old")
+    (stored,) = db.list_discs(connection, release.id)
+    assert (stored.cddb_id, stored.ripped_at) == ("abc", "then")
+    assert (stored.started_at, stored.seconds) == (None, None)
+    (track,) = db.list_tracks(connection, stored.id)
+    assert (track.crc32_pass1, track.result) == (99, db.TrackResult.VERIFIED)
+    assert (track.seconds_pass1, track.seconds_pass2) == (None, None)
+    connection.close()
+
+
+def test_rip_times_are_stored_as_floats(connection: sqlite3.Connection) -> None:
+    release = db.upsert_release(connection, db.ReleaseRow(discogs_id=1))
+    disc = db.upsert_disc(
+        connection,
+        db.DiscRow(
+            release_id=release.id, number=1, started_at="2026-11-30T12:00:00.000Z", seconds=862.4
+        ),
+    )
+    stored = db.upsert_track(
+        connection,
+        db.TrackRow(disc_id=disc.id, number=1, seconds_pass1=61.5, seconds_pass2=62.25),
+    )
+    assert (disc.started_at, disc.seconds) == ("2026-11-30T12:00:00.000Z", 862.4)
+    assert (stored.seconds_pass1, stored.seconds_pass2) == (61.5, 62.25)
+
+
 def test_newer_schema_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "spindle.db"
     connection = db.connect(path)

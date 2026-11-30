@@ -21,6 +21,9 @@ metadata source, and records what it did in a database.
   abort. Edit opens a TOML file in `$EDITOR` (`nvim`).
 - **Source of truth**: the tags in the FLAC files hold the metadata. The database holds what tags
   cannot, and its release rows can be rebuilt from tags.
+- **Rip times**: how long each pass of a track took, and how long the disc took as a whole, are
+  recorded in `rip.json` and the database, so that the remaining work can be estimated and a disc
+  that fought the drive can be spotted afterwards. `cdparanoia` is still given no timeout.
 - **External tools** are run only from `spindle/tools.py`.
 
 ## Archive layout
@@ -148,8 +151,10 @@ SQLite at `/mnt/music/sorted/spindle.db`.
 
 - `releases`: Discogs release ID, master ID, archive path, label, catalogue number, artist, title,
   origin, how it was matched, the saved review document, timestamps.
-- `discs`: release, disc number, table of contents, AccurateRip disc IDs, rip log, timestamps.
-- `tracks`: disc, track number, CRC32 per pass, AccurateRip checksums, verification result.
+- `discs`: release, disc number, table of contents, AccurateRip disc IDs, rip log, timestamps,
+  and how long the rip took.
+- `tracks`: disc, track number, CRC32 per pass, how long each of the first two passes took,
+  AccurateRip checksums, verification result.
 - `collection`: a cache of the owner's Discogs collection.
 
 Origin is one of `cd`, `digital`, `unknown`. New rips are `cd`. Some existing releases were bought

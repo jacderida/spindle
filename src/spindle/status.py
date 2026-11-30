@@ -3,6 +3,7 @@
 import sqlite3
 from collections import Counter
 from pathlib import Path
+from statistics import median
 
 from mutagen import MutagenError
 
@@ -10,6 +11,7 @@ from spindle import db
 from spindle.check import holds_flac
 from spindle.collection import CD_FORMATS, SEPARATOR
 from spindle.config import Config
+from spindle.duration import format_duration
 from spindle.importer import accepted_review, import_started, is_tagged
 from spindle.review import ReviewError
 from spindle.staging import StagedDisc, StagingError, staged_discs
@@ -24,6 +26,7 @@ def format_status(config: Config, connection: sqlite3.Connection, *, missing: bo
         [
             *_origins(releases),
             *_verification(connection, releases),
+            *_rip_times(connection, releases),
             *_in_progress(config, connection),
             *_placeholders(config, releases),
             *_missing(connection, releases, missing),
@@ -49,6 +52,30 @@ def _verification(connection: sqlite3.Connection, releases: list[db.ReleaseRow])
                 )
                 counts[weakest] += 1
     return ["Discs by verification:", *(f"  {r}: {counts[r]}" for r in db.TrackResult)]
+
+
+def _rip_times(connection: sqlite3.Connection, releases: list[db.ReleaseRow]) -> list[str]:
+    """The median time a disc took, one-pass discs apart from two-pass ones.
+
+    A disc needed a second pass when any of its tracks has a `crc32_pass2`. Discs ripped before
+    times were recorded have no `seconds` and are left out altogether.
+    """
+    one: list[float] = []
+    two: list[float] = []
+    for row in releases:
+        for disc in db.list_discs(connection, row.id):
+            if disc.seconds is None:
+                continue
+            tracks = db.list_tracks(connection, disc.id)
+            group = two if any(track.crc32_pass2 is not None for track in tracks) else one
+            group.append(disc.seconds)
+    parts = [
+        f"{name} {format_duration(median(times))} over {len(times)} "
+        f"disc{'' if len(times) == 1 else 's'}"
+        for name, times in (("one pass", one), ("two passes", two))
+        if times
+    ]
+    return [f"Rip times (median): {', '.join(parts) if parts else 'none recorded yet'}"]
 
 
 def _in_progress(config: Config, connection: sqlite3.Connection) -> list[str]:
