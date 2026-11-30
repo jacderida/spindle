@@ -47,7 +47,7 @@ def scan(archive_dir: Path) -> Iterator[ScannedRelease]:
     """
     for label_dir in _directories(archive_dir):
         for release_dir in _directories(label_dir):
-            yield _scan_release(release_dir)
+            yield scan_release(release_dir)
 
 
 def parse_description(description: str) -> tuple[str, str] | None:
@@ -75,7 +75,7 @@ def _directories(parent: Path) -> list[Path]:
     return sorted(path for path in parent.iterdir() if path.is_dir())
 
 
-def _scan_release(path: Path) -> ScannedRelease:
+def scan_release(path: Path) -> ScannedRelease:
     try:
         parsed = parse_release_dir(path.name)
     except ValueError:

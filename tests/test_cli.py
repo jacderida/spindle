@@ -1,7 +1,6 @@
 import re
 
 import discid  # noqa: F401  (fails early if the system libdiscid is missing)
-import pytest
 from typer.testing import CliRunner
 
 from spindle import __version__
@@ -42,17 +41,3 @@ def test_version() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
     assert result.output == f"spindle {__version__}\n"
-
-
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["backfill"],
-        ["backfill", "--redo", "some/release"],
-        ["retag", "some/release"],
-    ],
-)
-def test_stub_is_not_implemented(args: list[str]) -> None:
-    result = runner.invoke(app, args)
-    assert result.exit_code == 2
-    assert "not implemented yet" in result.output

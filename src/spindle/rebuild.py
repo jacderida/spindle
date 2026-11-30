@@ -41,8 +41,8 @@ def _apply(
             report.warnings.append(f"Cannot read tags: {release.tag_error}")
 
         existing = db.get_release_by_path(connection, release.relative_path)
-        row = _row(release, existing)
-        row = _identify(connection, release, row, report.warnings)
+        row = row_from_scan(release, existing)
+        row = identify_from_tags(connection, release, row, report.warnings)
         db.upsert_release(connection, row)
 
         if row.state is db.State.PRESENT:
@@ -55,7 +55,7 @@ def _apply(
             report.with_id += 1
 
 
-def _row(release: ScannedRelease, existing: db.ReleaseRow | None) -> db.ReleaseRow:
+def row_from_scan(release: ScannedRelease, existing: db.ReleaseRow | None) -> db.ReleaseRow:
     """The row to store, apart from the Discogs ID.
 
     Each descriptive column comes from the tags. Without a tag, a value already stored is kept,
@@ -86,7 +86,7 @@ def _first_known(*values: str | None) -> str | None:
     return next((value for value in values if value is not None), None)
 
 
-def _identify(
+def identify_from_tags(
     connection: sqlite3.Connection,
     release: ScannedRelease,
     row: db.ReleaseRow,

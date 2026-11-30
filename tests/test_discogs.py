@@ -110,6 +110,12 @@ def test_search_follows_pages(api: respx.MockRouter, client: DiscogsClient) -> N
     assert client.search(catno="X") == [{"id": 1}, {"id": 2}]
 
 
+def test_search_can_stop_after_some_pages(api: respx.MockRouter, client: DiscogsClient) -> None:
+    route = api.get("/database/search").mock(return_value=page("results", [{"id": 1}], 1, 50))
+    assert client.search(catno="X", max_pages=1) == [{"id": 1}]
+    assert route.call_count == 1
+
+
 @respx.mock
 def test_download_image(client: DiscogsClient) -> None:
     route = respx.get("https://i.discogs.com/a.jpg").respond(content=b"jpeg")

@@ -57,9 +57,9 @@ class DiscogsClient:
     def master(self, master_id: int) -> Json:
         return self._json("GET", f"/masters/{master_id}")
 
-    def search(self, **params: str) -> list[Json]:
-        """Every page of a release search."""
-        return self._pages("/database/search", "results", {"type": "release", **params})
+    def search(self, *, max_pages: int | None = None, **params: str) -> list[Json]:
+        """Every page of a release search, or only the first `max_pages`."""
+        return self._pages("/database/search", "results", {"type": "release", **params}, max_pages)
 
     def username(self) -> str:
         """The name of the token's owner."""
@@ -80,14 +80,16 @@ class DiscogsClient:
     def download_image(self, url: str) -> bytes:
         return self._request("GET", url).content
 
-    def _pages(self, path: str, key: str, params: dict[str, str]) -> list[Json]:
+    def _pages(
+        self, path: str, key: str, params: dict[str, str], max_pages: int | None = None
+    ) -> list[Json]:
         items: list[Json] = []
         page = 1
         while True:
             query = {**params, "per_page": PER_PAGE, "page": page}
             data = self._json("GET", path, params=query)
             items += data[key]
-            if page >= data["pagination"]["pages"]:
+            if page >= data["pagination"]["pages"] or page == max_pages:
                 return items
             page += 1
 
