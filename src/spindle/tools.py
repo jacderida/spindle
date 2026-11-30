@@ -4,8 +4,12 @@ No other module may call `subprocess`, so that tests can replace these with fake
 functions are placeholders to be filled in as the commands that need them are written.
 """
 
+import fcntl
+import os
+import struct
 import subprocess
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 Completed = subprocess.CompletedProcess[str]
@@ -50,6 +54,50 @@ def cdparanoia_rip_track(
     instead. cdparanoia writes its progress and complaints to stderr.
     """
     return run(["cdparanoia", "-d", device, "-O", str(read_offset), "-z", "-w", str(track), output])
+
+
+# From <linux/cdrom.h>.
+_CDROMREADTOCHDR = 0x5305
+_CDROMREADTOCENTRY = 0x5306
+_CDROM_LBA = 0x01
+_CDROM_LEADOUT = 0xAA
+# struct cdrom_tocentry: track, adr and ctrl (bit fields in one byte), format, padding, the
+# address (an int when the format is LBA), datamode, padding.
+_TOCENTRY = struct.Struct("=BBBxiB3x")
+
+
+@dataclass(frozen=True)
+class DriveToc:
+    """The table of contents exactly as the drive reports it, with nothing left out.
+
+    Addresses are logical block addresses, so track 1 of a standard disc starts at 0, not 150.
+    """
+
+    first_track: int
+    starts: tuple[int, ...]  # one per track, from `first_track` up, data tracks included
+    leadout: int
+
+
+def read_drive_toc(device: str) -> DriveToc:
+    """Ask the drive for its table of contents with the Linux CD-ROM ioctls.
+
+    libdiscid reads the same thing but then drops data tracks that follow the audio, which
+    AccurateRip needs. Raises OSError if the drive cannot be asked.
+    """
+    fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        header = fcntl.ioctl(fd, _CDROMREADTOCHDR, bytes(2))
+        first, last = header[0], header[1]
+
+        def start(track: int) -> int:
+            request = _TOCENTRY.pack(track, 0, _CDROM_LBA, 0, 0)
+            entry = _TOCENTRY.unpack(fcntl.ioctl(fd, _CDROMREADTOCENTRY, request))
+            return entry[3]
+
+        starts = tuple(start(track) for track in range(first, last + 1))
+        return DriveToc(first_track=first, starts=starts, leadout=start(_CDROM_LEADOUT))
+    finally:
+        os.close(fd)
 
 
 def flac() -> None:

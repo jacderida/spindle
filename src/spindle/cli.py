@@ -8,6 +8,7 @@ from typing import Annotated, NoReturn
 import typer
 
 from spindle import __version__, db
+from spindle.accuraterip import AccurateRipVerifier
 from spindle.collection import sync_collection
 from spindle.config import ConfigError, load_config
 from spindle.discogs import DiscogsClient, DiscogsError
@@ -127,6 +128,12 @@ def rip(
         bool,
         typer.Option("--no-eject", help="Do not eject the disc. `rip` never ejects by itself."),
     ] = False,
+    no_accuraterip: Annotated[
+        bool,
+        typer.Option(
+            "--no-accuraterip", help="Do not ask AccurateRip: rip every track twice and compare."
+        ),
+    ] = False,
 ) -> None:
     """Rip and verify one disc into staging."""
 
@@ -147,7 +154,7 @@ def rip(
                 connection,
                 release_id,
                 disc,
-                verifier=NullVerifier(),
+                verifier=NullVerifier() if no_accuraterip else AccurateRipVerifier(),
                 keep_unverified=keep_unverified,
                 echo=typer.echo,
                 force=force,

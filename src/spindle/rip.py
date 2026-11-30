@@ -105,6 +105,8 @@ def rip_disc(
             "pre-track audio, which will not be ripped."
         )
     lookup = verifier.lookup(toc)
+    if lookup.warning:
+        echo(f"Warning: {lookup.warning}")
     echo(_describe(lookup))
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -116,7 +118,7 @@ def rip_disc(
         for track in tracks:
             if track.result is None:
                 _give_up(track, directory, keep_unverified)
-        _finish(config, connection, discogs_id, disc, directory, toc, tracks, log)
+        _finish(config, connection, discogs_id, disc, directory, toc, lookup, tracks, log)
     except BaseException:
         # There will be no rip.json, so this is the only record of what cdparanoia said.
         with contextlib.suppress(OSError):  # do not hide the failure being reported
@@ -149,6 +151,7 @@ def checksum(path: Path, sectors: int) -> int:
 def _describe(lookup: DiscLookup) -> str:
     if not lookup.known:
         return "AccurateRip: unknown disc, two passes needed"
+    # Several entries can come from one pressing: v1 and v2 checksums are submitted separately.
     return (
         f"AccurateRip: known disc, {lookup.pressings} pressings, "
         f"confidence up to {lookup.confidence}"
@@ -230,6 +233,7 @@ def _finish(
     disc: int,
     directory: Path,
     toc: Toc,
+    lookup: DiscLookup,
     tracks: list[TrackRip],
     log: list[str],
 ) -> None:
@@ -239,6 +243,7 @@ def _finish(
         "disc": disc,
         "read_offset": config.read_offset,
         "toc": toc.to_dict(),
+        "accuraterip_ids": list(lookup.disc_ids) if lookup.disc_ids else None,
         "tracks": [
             {
                 "number": track.track.number,
@@ -266,7 +271,7 @@ def _finish(
 
     # rip.json is written inside the transaction, so that a failure to write it records nothing.
     with db.transaction(connection):
-        _record(connection, discogs_id, disc, toc, tracks, full_log)
+        _record(connection, discogs_id, disc, toc, lookup, tracks, full_log)
         partial = directory / f"{RIP_JSON}.partial"
         partial.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         partial.replace(directory / RIP_JSON)
@@ -277,9 +282,12 @@ def _record(
     discogs_id: int,
     disc: int,
     toc: Toc,
+    lookup: DiscLookup,
     tracks: list[TrackRip],
     log: str,
 ) -> None:
+    # The whole row is written here in one go, from this rip, so nothing of an earlier one is kept.
+    ar_id1, ar_id2 = lookup.disc_ids or (None, None)
     release = db.get_release_by_discogs_id(connection, discogs_id) or db.upsert_release(
         connection,
         db.ReleaseRow(discogs_id=discogs_id, origin=db.Origin.CD, state=db.State.STAGING),
@@ -290,6 +298,8 @@ def _record(
             release_id=release.id,
             number=disc,
             toc_json=json.dumps(toc.to_dict()),
+            ar_id1=ar_id1,
+            ar_id2=ar_id2,
             cddb_id=toc.freedb_id,
             rip_log=log,
         ),
