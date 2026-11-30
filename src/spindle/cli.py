@@ -1,11 +1,15 @@
-"""The command line interface. Commands are stubs until later work implements them."""
+"""The command line interface. Most commands are stubs until later work implements them."""
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Annotated, NoReturn
 
 import typer
 
-from spindle import __version__
+from spindle import __version__, db
+from spindle.config import ConfigError, load_config
+from spindle.rebuild import rebuild as rebuild_database
 
 
 def _typer(help: str) -> typer.Typer:
@@ -29,6 +33,11 @@ Catno = Annotated[str | None, typer.Option(help="Search by catalogue number.")]
 def _not_implemented() -> NoReturn:
     typer.echo("not implemented yet", err=True)
     raise typer.Exit(code=2)
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(code=1)
 
 
 def _show_version(value: bool) -> None:
@@ -130,4 +139,18 @@ def sync() -> None:
 @db_app.command()
 def rebuild() -> None:
     """Regenerate release rows from tags."""
-    _not_implemented()
+    try:
+        config = load_config()
+        # Checked before the database is opened, so that a wrong path creates nothing.
+        if not config.archive_dir.is_dir():
+            _fail(f"No archive directory at {config.archive_dir}")
+        with closing(db.connect(config.database)) as connection:
+            report = rebuild_database(connection, config.archive_dir)
+    except (ConfigError, db.DatabaseError, sqlite3.Error, OSError) as error:
+        _fail(str(error))
+    for warning in report.warnings:
+        typer.echo(f"warning: {warning}", err=True)
+    typer.echo(f"present: {report.present}")
+    typer.echo(f"placeholder: {report.placeholder}")
+    typer.echo(f"with ID: {report.with_id}")
+    typer.echo(f"without ID: {report.without_id}")

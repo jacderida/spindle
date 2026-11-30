@@ -62,7 +62,6 @@ def test_version() -> None:
         ["retag", "some/release"],
         ["status"],
         ["collection", "sync"],
-        ["db", "rebuild"],
     ],
 )
 def test_stub_is_not_implemented(args: list[str]) -> None:
