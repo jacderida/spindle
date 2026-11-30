@@ -1,0 +1,381 @@
+"""`spindle import`, on tiny FLACs tagged in a temporary staging directory."""
+
+import errno
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from conftest import MakeFlac
+
+from spindle import db, importer
+from spindle.config import Config
+from spindle.discogs import DiscogsError
+from spindle.importer import ImportFailed, import_release
+from spindle.model import Disc, Release, Track
+from spindle.staging import StagingError
+from spindle.tag import tag_release
+
+RELEASE = 12345
+JPEG = b"\xff\xd8\xff\xe0 not really a picture"
+TARGET = "Label/[CAT 1] Artist - Title (2000)"
+
+
+def release(*track_counts: int, **changes: object) -> Release:
+    values = {
+        "discogs_id": RELEASE,
+        "master_id": 50,
+        "label": "Label",
+        "catno": "CAT 1",
+        "album_artist": "Artist",
+        "title": "Title",
+        "year": 2000,
+        "cover_url": "https://i.discogs.com/cover.jpg",
+        "discs": [
+            Disc(
+                number=disc,
+                tracks=[
+                    Track(number=n, artist="Artist", title=f"Song {n}") for n in range(1, count + 1)
+                ],
+            )
+            for disc, count in enumerate(track_counts or (2,), 1)
+        ],
+    }
+    return Release(**(values | changes))
+
+
+class Harness:
+    def __init__(self, config: Config, connection: sqlite3.Connection, make_flac: MakeFlac):
+        self.config = config
+        self.connection = connection
+        self.make_flac = make_flac
+        self.staging = config.staging_dir / str(RELEASE)
+        self.target = config.archive_dir / TARGET
+        self.questions: list[str] = []
+        self.answer = False
+        self.added: list[int] = []
+        self.output: list[str] = []
+
+    def wavs(self, disc: int, count: int) -> Path:
+        directory = self.staging / f"CD{disc}"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "rip.json").write_text("{}")
+        for number in range(1, count + 1):
+            (directory / f"{number:02}.wav").write_bytes(b"wav")
+        return directory
+
+    def stage(self, metadata: Release | None = None) -> None:
+        """Stage and tag a release as `rip`, `encode` and `tag` leave it."""
+        metadata = metadata or release()
+        for disc in metadata.discs:
+            directory = self.wavs(disc.number, len(disc.tracks))
+            for track in disc.tracks:
+                self.make_flac(directory / f"{track.number:02}.flac")
+        tag_release(
+            self.config,
+            self.connection,
+            RELEASE,
+            fetch=lambda number: metadata,
+            download=lambda url: JPEG,
+            editor=lambda path: pytest.fail("the editor was opened"),
+            ask=lambda prompt: "a",
+            echo=lambda line: None,
+        )
+
+    def confirm(self, question: str) -> bool:
+        self.questions.append(question)
+        return self.answer
+
+    def run(self, **options: object) -> Path:
+        return import_release(
+            self.config,
+            self.connection,
+            RELEASE,
+            add_to_collection=self.added.append,
+            confirm=self.confirm,
+            echo=self.output.append,
+            **options,
+        )
+
+    def archived(self) -> list[str]:
+        root = self.config.archive_dir
+        return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+
+    def row(self) -> db.ReleaseRow:
+        return db.get_release_by_discogs_id(self.connection, RELEASE)
+
+
+@pytest.fixture
+def harness(tmp_path: Path, make_flac: MakeFlac) -> Iterator[Harness]:
+    config = Config(
+        path=tmp_path / "config.toml",
+        archive_dir=tmp_path / "archive",
+        staging_dir=tmp_path / "staging",
+        database=tmp_path / "spindle.db",
+    )
+    config.archive_dir.mkdir()
+    with closing(db.connect(config.database)) as connection:
+        yield Harness(config, connection, make_flac)
+
+
+def mode(path: Path) -> int:
+    return path.stat().st_mode & 0o777
+
+
+def test_single_disc(harness: Harness) -> None:
+    harness.stage()
+    assert harness.run() == harness.target
+    assert harness.archived() == [
+        f"{TARGET}/01 - Song 1.flac",
+        f"{TARGET}/02 - Song 2.flac",
+        f"{TARGET}/cover.jpg",
+    ]
+    assert all(mode(harness.config.archive_dir / name) == 0o644 for name in harness.archived())
+    assert mode(harness.target) == mode(harness.target.parent) == 0o755
+    assert list(harness.config.staging_dir.iterdir()) == []
+    row = harness.row()
+    assert (row.path, row.origin, row.state, row.match_method) == (TARGET, "cd", "present", "rip")
+    assert (row.master_id, row.label, row.catno, row.year) == (50, "Label", "CAT 1", 2000)
+
+
+def test_two_discs(harness: Harness) -> None:
+    harness.stage(release(2, 1))
+    harness.run()
+    assert harness.archived() == [
+        f"{TARGET}/CD1/01 - Song 1.flac",
+        f"{TARGET}/CD1/02 - Song 2.flac",
+        f"{TARGET}/CD2/01 - Song 1.flac",
+        f"{TARGET}/cover.jpg",
+    ]
+    assert mode(harness.target / "CD2") == 0o755
+    assert not harness.staging.exists()
+
+
+def test_fills_a_placeholder_replacing_an_unmatched_row(harness: Harness) -> None:
+    harness.target.mkdir(parents=True)
+    harness.target.chmod(0o775)
+    db.upsert_release(harness.connection, db.ReleaseRow(path=TARGET, state=db.State.PLACEHOLDER))
+    harness.stage()
+    harness.run()
+    assert len(harness.archived()) == 3
+    assert mode(harness.target) == 0o755
+    assert [row.discogs_id for row in db.list_releases(harness.connection)] == [RELEASE]
+
+
+def test_an_existing_label_directory_with_a_trailing_dot(harness: Harness) -> None:
+    label = harness.config.archive_dir / "diametric."
+    label.mkdir()
+    label.chmod(0o775)
+    harness.stage(release(label="diametric."))
+    target = harness.run()
+    assert target.parent == label
+    assert list(harness.config.archive_dir.iterdir()) == [label]
+    assert mode(label) == 0o775  # left as it was
+
+
+def test_refuses_when_flacs_exist(harness: Harness) -> None:
+    harness.stage()
+    other = harness.target / "01 - Old.flac"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"old")
+    with pytest.raises(ImportFailed, match="already holds FLAC files"):
+        harness.run()
+    assert harness.archived() == [f"{TARGET}/01 - Old.flac"]
+    assert (harness.staging / "CD1" / "01 - Song 1.flac").is_file()
+    assert harness.row().path is None
+
+    harness.run(force=True)
+    assert other.read_bytes() == b"old"
+    assert len(harness.archived()) == 4
+
+
+def test_refuses_a_second_copy_elsewhere(harness: Harness) -> None:
+    harness.stage()
+    harness.run()
+    db.save_review(harness.connection, harness.row(), release(title="Renamed").to_toml())
+    harness.stage(release(title="Renamed"))
+    with pytest.raises(ImportFailed, match="already in the archive at"):
+        harness.run()
+
+
+def test_database_failure_keeps_staging_and_can_be_run_again(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.stage()
+    upsert = db.upsert_release
+
+    def fail(connection: sqlite3.Connection, row: db.ReleaseRow) -> db.ReleaseRow:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "upsert_release", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        harness.run()
+    assert (harness.staging / "CD1" / "01.wav").is_file()
+    assert harness.questions == []
+
+    monkeypatch.setattr(db, "upsert_release", upsert)
+    harness.run()
+    assert not harness.staging.exists()
+    assert harness.row().path == TARGET
+
+
+def test_interrupted_move_can_be_run_again(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.stage()
+    move = importer._move
+
+    def fail_on_second(source: Path, destination: Path) -> None:
+        if source.name.startswith("02"):
+            raise OSError("disk fell off")
+        move(source, destination)
+
+    monkeypatch.setattr(importer, "_move", fail_on_second)
+    with pytest.raises(OSError):
+        harness.run()
+    monkeypatch.setattr(importer, "_move", move)
+    harness.run()
+    assert len(harness.archived()) == 3
+    assert not harness.staging.exists()
+
+
+def test_resuming_does_not_overwrite_someone_elses_files(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.stage()
+
+    def fail(source: Path, destination: Path) -> None:
+        raise OSError("disk fell off")
+
+    monkeypatch.setattr(importer, "_move", fail)
+    with pytest.raises(OSError):
+        harness.run()
+    other = harness.target / "01 - Song 1.flac"
+    other.write_bytes(b"another pressing")
+    with pytest.raises(ImportFailed, match="already holds FLAC files"):
+        harness.run()
+    assert other.read_bytes() == b"another pressing"
+
+
+def test_a_disc_ripped_again_is_not_taken_for_imported(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.stage()
+
+    def fail(*args: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(importer, "_record", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        harness.run()
+    later = (harness.staging / importer.IMPORT_MARKER).stat().st_mtime_ns + 1_000_000_000
+    wav = harness.staging / "CD1" / "01.wav"
+    os.utime(wav, ns=(later, later))
+    with pytest.raises(ImportFailed, match="not tagged"):
+        harness.run()
+    assert wav.is_file()
+
+
+def test_copies_across_filesystems(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness.stage()
+    rename = Path.replace
+
+    def replace_within_one(self: Path, target: Path) -> Path:
+        if self.is_relative_to(harness.staging):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "replace", replace_within_one)
+    harness.run()
+    assert len(harness.archived()) == 3
+    assert not harness.staging.exists()
+
+
+def test_requires_every_disc(harness: Harness) -> None:
+    harness.stage()
+    two = release(2, 1)
+    db.save_review(harness.connection, harness.row(), two.to_toml())
+    with pytest.raises(ImportFailed, match="CD2 is not ripped"):
+        harness.run()
+
+
+def test_refuses_a_disc_the_release_does_not_list(harness: Harness) -> None:
+    harness.stage()
+    harness.wavs(2, 1)
+    with pytest.raises(ImportFailed, match="does not list"):
+        harness.run()
+    assert (harness.staging / "CD2" / "01.wav").is_file()
+
+
+def test_requires_tags_that_match_the_review(harness: Harness) -> None:
+    harness.stage()
+    db.save_review(harness.connection, harness.row(), release(year=1999).to_toml())
+    with pytest.raises(ImportFailed, match="spindle tag"):
+        harness.run()
+    assert harness.archived() == []
+
+
+def test_requires_an_accepted_review_and_staging(harness: Harness) -> None:
+    with pytest.raises(ImportFailed, match="No accepted review"):
+        harness.run()
+    harness.stage()
+    harness.run()
+    with pytest.raises(StagingError, match="Nothing is staged"):
+        harness.run()
+
+
+@pytest.mark.parametrize(
+    ("options", "answer", "asked", "added"),
+    [
+        ({}, False, 1, []),
+        ({}, True, 1, [RELEASE]),
+        ({"yes": True}, True, 0, []),
+        ({"collection_answer": True}, False, 0, [RELEASE]),
+        ({"collection_answer": False}, True, 0, []),
+    ],
+)
+def test_collection_question(
+    harness: Harness, options: dict, answer: bool, asked: int, added: list[int]
+) -> None:
+    harness.stage()
+    harness.answer = answer
+    harness.run(**options)
+    assert (len(harness.questions), harness.added) == (asked, added)
+
+
+def test_a_release_in_the_collection_is_not_asked_about(harness: Harness) -> None:
+    harness.stage()
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=RELEASE))
+    harness.run(collection_answer=True)
+    assert (harness.questions, harness.added) == ([], [])
+
+
+def test_failing_to_add_to_the_collection_is_a_warning(harness: Harness) -> None:
+    harness.stage()
+
+    def refuse(release_id: int) -> None:
+        raise DiscogsError("Discogs returned 500")
+
+    import_release(
+        harness.config,
+        harness.connection,
+        RELEASE,
+        add_to_collection=refuse,
+        confirm=lambda question: True,
+        echo=harness.output.append,
+    )
+    assert harness.row().path == TARGET
+    assert any("could not add" in line for line in harness.output)
+
+
+def test_a_row_with_rip_results_keeps_them(harness: Harness) -> None:
+    other = db.upsert_release(harness.connection, db.ReleaseRow(discogs_id=7, path=TARGET))
+    db.upsert_disc(harness.connection, db.DiscRow(release_id=other.id, number=1))
+    harness.target.mkdir(parents=True)
+    harness.stage(release())
+    harness.run()
+    kept = db.get_release_by_discogs_id(harness.connection, 7)
+    assert (kept.path, kept.state) == (None, "staging")
+    assert harness.row().path == TARGET

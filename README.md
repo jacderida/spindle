@@ -21,9 +21,21 @@ The project is at an early stage. These commands are implemented:
   If no accepted review matches the staged discs, it first shows a summary of the Discogs metadata
   to accept, edit (as TOML, in `$VISUAL`, `$EDITOR` or `nvim`) or quit. `--review` asks even when
   one does match. `--yes` accepts without asking, and fails if an edit would be needed.
+- `spindle check <discogs-id>` says whether a release is already in the archive: `present`,
+  `placeholder`, `other-pressing`, `possible-match` or `absent`. It exits 1 for `present`, 2 if it
+  cannot tell, and 0 otherwise.
+- `spindle import <discogs-id>` moves a tagged release into the archive, records it and deletes its
+  staging directory, WAVs included. It will not put files beside existing FLACs without `--force`.
+  If the release is not in your Discogs collection it offers to add it; `--yes` skips the question
+  and does not add.
+- `spindle add --id <discogs-id>`, `--barcode <digits>` or `--catno <text>` does all of the above
+  for the CD in the drive, asking every question before it starts ripping. For a set, it ejects
+  after each disc and prints the command for the next, ending with `--disc N`. After a failure,
+  `--resume` carries on from what is staged.
+- `spindle status` summarises progress. `--missing` lists the collection CDs not yet archived.
 - `spindle db rebuild` records the releases already in the archive in the database.
 
-See [docs/design.md](docs/design.md) for what the other commands will do.
+`backfill` and `retag` are not implemented yet. See [docs/design.md](docs/design.md).
 
 ## Requirements
 

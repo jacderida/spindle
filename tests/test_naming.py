@@ -39,9 +39,9 @@ def test_replaced_characters_do_not_collapse_spaces(title: str, expected: str) -
     assert release_dir(release(title=title)).name == f"[CAT 1] Artist - {expected} (2000)"
 
 
-def test_every_replaced_character_and_trailing_dots() -> None:
+def test_every_replaced_character_and_trailing_spaces() -> None:
     assert sanitise('a/b:c?d*e"f<g>h|i\\j') == "a b c d e f g h i j"
-    assert sanitise("Trailing. . ") == "Trailing"
+    assert sanitise("Trailing. . ") == "Trailing. ."
     assert sanitise("..Leading") == "..Leading"
 
 
@@ -63,6 +63,11 @@ def test_missing_year_and_label() -> None:
 @pytest.mark.parametrize("label", [".", "..", " "])
 def test_label_cannot_escape_or_vanish(label: str) -> None:
     assert release_dir(release(label=label)).parts[0] == "Not On Label"
+
+
+@pytest.mark.parametrize("label", ["diametric.", "Revisited Rec."])
+def test_a_label_keeps_its_trailing_dot(label: str) -> None:
+    assert release_dir(release(label=label)).parts[0] == label
 
 
 def test_unicode_is_unchanged() -> None:

@@ -1,7 +1,8 @@
-"""The command line interface. Most commands are stubs until later work implements them."""
+"""The command line interface. `backfill` and `retag` are stubs until later work."""
 
 import sqlite3
 from contextlib import closing, nullcontext
+from functools import cache
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -10,16 +11,20 @@ from mutagen import MutagenError
 
 from spindle import __version__, db, tools
 from spindle.accuraterip import AccurateRipVerifier
+from spindle.add import AddContext, AddStopped, add_release
+from spindle.check import CheckError, Outcome, check_release
 from spindle.collection import sync_collection
 from spindle.config import ConfigError, load_config
 from spindle.discogs import DiscogsClient, DiscogsError
 from spindle.encode import encode_release
+from spindle.importer import ImportFailed, import_release
 from spindle.rebuild import rebuild as rebuild_database
 from spindle.release import fetch_release
 from spindle.review import ReviewError
 from spindle.rip import RipError, rip_disc
 from spindle.search import format_table, search_releases
 from spindle.staging import StagingError
+from spindle.status import format_status
 from spindle.tag import tag_release
 from spindle.toc import TocError
 from spindle.tools import ToolError
@@ -72,6 +77,36 @@ def main(
     pass
 
 
+def _search_term(barcode: str | None, catno: str | None) -> str | None:
+    """Check the one search term given, returning the barcode tidied up."""
+    if barcode is not None:
+        # Barcodes are often printed, and so typed, with spaces or hyphens.
+        barcode = barcode.replace(" ", "").replace("-", "")
+        if not (barcode.isascii() and barcode.isdigit()):
+            raise typer.BadParameter("A barcode is made of digits.", param_hint="--barcode")
+    elif catno is not None and not catno.strip():
+        raise typer.BadParameter("The catalogue number is empty.", param_hint="--catno")
+    return barcode
+
+
+def _ask(prompt: str) -> str:
+    return typer.prompt(prompt, default="", show_default=False)
+
+
+def _confirm(question: str) -> bool:
+    return typer.confirm(question, default=False)
+
+
+def _read_only(path: Path) -> sqlite3.Connection:
+    """The database, or an empty one in memory so that reading never creates the file."""
+    if path.exists():
+        return db.connect(path)
+    # A missing directory is more likely a wrong path or an unmounted disk than a first run.
+    if not path.parent.is_dir():
+        raise db.DatabaseError(f"No directory for the database at {path.parent}")
+    return db.connect(Path(":memory:"))
+
+
 @app.command()
 def search(
     barcode: Barcode = None,
@@ -82,13 +117,7 @@ def search(
     """List candidate CD releases, collection matches (marked *) first."""
     if (barcode is None) == (catno is None):
         raise typer.BadParameter("Give exactly one of --barcode and --catno.")
-    if barcode is not None:
-        # Barcodes are often printed, and so typed, with spaces or hyphens.
-        barcode = barcode.replace(" ", "").replace("-", "")
-        if not (barcode.isascii() and barcode.isdigit()):
-            raise typer.BadParameter("A barcode is made of digits.", param_hint="--barcode")
-    elif not catno.strip():
-        raise typer.BadParameter("The catalogue number is empty.", param_hint="--catno")
+    barcode = _search_term(barcode, catno)
     try:
         config = load_config()
         with DiscogsClient(config.require_discogs_token()) as client:
@@ -115,8 +144,35 @@ def search(
 
 @app.command()
 def check(release_id: ReleaseId) -> None:
-    """Check whether a release is already in the archive."""
-    _not_implemented()
+    """Check whether a release is already in the archive.
+
+    Exits 1 if it is, 0 if it is not, and 2 if that cannot be told.
+    """
+    try:
+        config = load_config()
+        token = config.require_discogs_token()
+        with closing(_read_only(config.database)) as connection, DiscogsClient(token) as client:
+            release = fetch_release(client, release_id)
+            result = check_release(connection, config.archive_dir, release)
+    except (
+        CheckError,
+        ConfigError,
+        DiscogsError,
+        db.DatabaseError,
+        sqlite3.Error,
+        OSError,
+    ) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    for warning in result.warnings:
+        typer.echo(f"warning: {warning}", err=True)
+    if result.outcome is Outcome.OTHER_PRESSING:
+        typer.echo("warning: another pressing of this release is in the archive", err=True)
+    typer.echo(result.outcome)
+    for path in result.paths:
+        typer.echo(path)
+    if result.outcome is Outcome.PRESENT:
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -201,10 +257,6 @@ def tag(
     ] = False,
 ) -> None:
     """Write tags and cover, reviewing first if no review was accepted."""
-
-    def ask(prompt: str) -> str:
-        return typer.prompt(prompt, default="", show_default=False)
-
     try:
         config = load_config()
         token = config.require_discogs_token()
@@ -216,7 +268,7 @@ def tag(
                 fetch=lambda number: fetch_release(client, number),
                 download=client.download_image,
                 editor=tools.edit_file,
-                ask=ask,
+                ask=_ask,
                 echo=typer.echo,
                 review=review,
                 yes=yes,
@@ -237,9 +289,70 @@ def tag(
 
 
 @app.command("import")
-def import_(release_id: ReleaseId) -> None:
+def import_(
+    release_id: ReleaseId,
+    force: Annotated[
+        bool, typer.Option("--force", help="Import even if FLAC files are already there.")
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", help="Never ask. The Discogs collection is left alone."),
+    ] = False,
+) -> None:
     """Move a release into the archive and record it."""
-    _not_implemented()
+    try:
+        config = load_config()
+
+        def add_to_collection(number: int) -> None:
+            # Called after the files have moved, so a missing token only earns a warning.
+            try:
+                token = config.require_discogs_token()
+            except ConfigError as error:
+                raise DiscogsError(str(error)) from error
+            with DiscogsClient(token) as client:
+                client.add_to_collection(number)
+
+        with closing(db.connect(config.database)) as connection:
+            import_release(
+                config,
+                connection,
+                release_id,
+                add_to_collection=add_to_collection,
+                confirm=_confirm,
+                echo=typer.echo,
+                force=force,
+                yes=yes,
+            )
+    except (
+        ConfigError,
+        ImportFailed,
+        ReviewError,
+        StagingError,
+        MutagenError,
+        db.DatabaseError,
+        sqlite3.Error,
+        OSError,
+    ) as error:
+        _fail(str(error))
+
+
+def _choose_release(
+    client: DiscogsClient,
+    connection: sqlite3.Connection,
+    barcode: str | None,
+    catno: str | None,
+) -> int:
+    results = search_releases(client, connection, barcode=barcode, catno=catno)
+    if not results:
+        _fail("No CD releases found.")
+    typer.echo(format_table(results))
+    # One result still needs confirming: it may not be the pressing in hand.
+    while True:
+        answer = _ask(f"Release number [1-{len(results)}], or q to quit").strip().lower()
+        if answer == "q":
+            _fail("Stopped. Nothing was ripped.")
+        if answer.isascii() and answer.isdigit() and 1 <= int(answer) <= len(results):
+            return results[int(answer) - 1].discogs_id
 
 
 @app.command()
@@ -249,10 +362,44 @@ def add(
     ] = None,
     barcode: Barcode = None,
     catno: Catno = None,
-    resume: Annotated[bool, typer.Option("--resume", help="Resume an interrupted add.")] = False,
+    disc: Annotated[int, typer.Option(help="Disc number.", min=1)] = 1,
+    resume: Annotated[
+        bool, typer.Option("--resume", help="Skip ripping and carry on with what is staged.")
+    ] = False,
 ) -> None:
     """Take one CD from identification through to the archive."""
-    _not_implemented()
+    if sum(value is not None for value in (release_id, barcode, catno)) != 1:
+        raise typer.BadParameter("Give exactly one of --id, --barcode and --catno.")
+    barcode = _search_term(barcode, catno)
+    try:
+        config = load_config()
+        token = config.require_discogs_token()
+        with closing(db.connect(config.database)) as connection, DiscogsClient(token) as client:
+            if release_id is None:
+                release_id = _choose_release(client, connection, barcode, catno)
+            fetched = cache(lambda number: fetch_release(client, number))
+            context = AddContext(
+                config=config,
+                connection=connection,
+                fetch=fetched,
+                download=client.download_image,
+                add_to_collection=client.add_to_collection,
+                verifier=AccurateRipVerifier(),
+                editor=tools.edit_file,
+                ask=_ask,
+                confirm=_confirm,
+                echo=typer.echo,
+            )
+            add_release(context, release_id, disc=disc, resume=resume)
+    except (
+        AddStopped,
+        ConfigError,
+        DiscogsError,
+        db.DatabaseError,
+        sqlite3.Error,
+        OSError,
+    ) as error:
+        _fail(str(error))
 
 
 @app.command()
@@ -270,9 +417,19 @@ def retag(path: Annotated[Path, typer.Argument(help="Release directory.")]) -> N
 
 
 @app.command()
-def status() -> None:
+def status(
+    missing: Annotated[
+        bool, typer.Option("--missing", help="List the collection CDs not yet in the archive.")
+    ] = False,
+) -> None:
     """Summarise progress without changing anything."""
-    _not_implemented()
+    try:
+        config = load_config()
+        with closing(_read_only(config.database)) as connection:
+            summary = format_status(config, connection, missing=missing)
+    except (ConfigError, db.DatabaseError, sqlite3.Error, OSError) as error:
+        _fail(str(error))
+    typer.echo(summary)
 
 
 @collection_app.command()

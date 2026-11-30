@@ -11,6 +11,7 @@ from spindle.model import Disc, Release, Track
 
 NO_LABEL = "Not On Label"
 NO_CATNO = "none"
+_NOT_DIRECTORIES = ("", ".", "..")
 UNKNOWN_YEAR = "Unknown"
 
 _REPLACED = str.maketrans(dict.fromkeys('/:?*"<>|\\', " "))
@@ -29,7 +30,7 @@ class ParsedDir:
 
 def sanitise(component: str) -> str:
     """Make one path component safe. Runs of spaces are deliberately not collapsed."""
-    return component.translate(_REPLACED).rstrip(". ")
+    return component.translate(_REPLACED).rstrip(" ")
 
 
 def clean_catno(catno: str) -> str:
@@ -39,8 +40,10 @@ def clean_catno(catno: str) -> str:
 
 def release_dir(release: Release) -> PurePath:
     """`<Label>/[<CATNO>] <Album artist> - <Title> (<Year>)`, relative to the archive root."""
-    # A label of only dots sanitises to nothing, which would drop a directory level.
-    label = sanitise(release.label) or NO_LABEL
+    label = sanitise(release.label)
+    # These would drop a directory level, or file the release outside its place in the archive.
+    if label in _NOT_DIRECTORIES:
+        label = NO_LABEL
     catno = clean_catno(release.catno) or NO_CATNO
     year = release.year or UNKNOWN_YEAR
     name = sanitise(f"[{catno}] {release.album_artist} - {release.title} ({year})")
