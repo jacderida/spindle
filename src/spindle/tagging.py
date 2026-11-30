@@ -14,11 +14,16 @@ _FRONT_COVER = 3
 
 
 def write_tags(
-    release: Release, files: Mapping[TrackKey, Path], cover: bytes | None = None
+    release: Release,
+    files: Mapping[TrackKey, Path],
+    cover: bytes | None = None,
+    *,
+    keep_pictures: bool = False,
 ) -> None:
     """Replace the tags and pictures of each file with those of the track it holds.
 
-    `files` may cover only some of the release's tracks.
+    `files` may cover only some of the release's tracks. With `keep_pictures` the pictures
+    already embedded are left alone and `cover` is ignored.
     """
     tracks = {
         (disc.number, track.number): (disc, track)
@@ -31,10 +36,22 @@ def write_tags(
             audio.add_tags()
         audio.tags.clear()
         audio.tags.update(track_tags(release, *tracks[key]))
-        audio.clear_pictures()
-        if cover is not None:
-            audio.add_picture(_picture(cover))
+        if not keep_pictures:
+            audio.clear_pictures()
+            if cover is not None:
+                audio.add_picture(_picture(cover))
         audio.save()
+
+
+def add_identity_tags(path: Path, discogs_id: int, label: str, catno: str) -> None:
+    """Set `DISCOGS_RELEASE_ID`, `LABEL` and `CATALOGNUMBER`, leaving everything else alone."""
+    audio = FLAC(path)
+    if audio.tags is None:
+        audio.add_tags()
+    audio.tags["DISCOGS_RELEASE_ID"] = str(discogs_id)
+    audio.tags["LABEL"] = label
+    audio.tags["CATALOGNUMBER"] = catno
+    audio.save()
 
 
 def track_tags(release: Release, disc: Disc, track: Track) -> dict[str, str]:

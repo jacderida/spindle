@@ -1,4 +1,4 @@
-"""The command line interface. `backfill` and `retag` are stubs until later work."""
+"""The command line interface."""
 
 import sqlite3
 from contextlib import closing, nullcontext
@@ -12,6 +12,8 @@ from mutagen import MutagenError
 from spindle import __version__, db, tools
 from spindle.accuraterip import AccurateRipVerifier
 from spindle.add import AddContext, AddStopped, add_release
+from spindle.backfill import BATCH_SIZE, BackfillError, BackfillStopped, Report
+from spindle.backfill import backfill as backfill_archive
 from spindle.check import CheckError, Outcome, check_release
 from spindle.collection import sync_collection
 from spindle.config import ConfigError, load_config
@@ -20,6 +22,7 @@ from spindle.encode import encode_release
 from spindle.importer import ImportFailed, import_release
 from spindle.rebuild import rebuild as rebuild_database
 from spindle.release import fetch_release
+from spindle.retag import RetagError, retag_release
 from spindle.review import ReviewError
 from spindle.rip import RipError, rip_disc
 from spindle.search import format_table, search_releases
@@ -47,11 +50,6 @@ app.add_typer(db_app, name="db")
 ReleaseId = Annotated[int, typer.Argument(help="Discogs release ID.", min=1)]
 Barcode = Annotated[str | None, typer.Option(help="Search by barcode.")]
 Catno = Annotated[str | None, typer.Option(help="Search by catalogue number.")]
-
-
-def _not_implemented() -> NoReturn:
-    typer.echo("not implemented yet", err=True)
-    raise typer.Exit(code=2)
 
 
 def _fail(message: str) -> NoReturn:
@@ -404,16 +402,117 @@ def add(
 
 @app.command()
 def backfill(
-    redo: Annotated[Path | None, typer.Option(help="Match this release directory again.")] = None,
+    redo: Annotated[
+        Path | None, typer.Option(help="Match this release directory again, and only it.")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the decisions; ask and write nothing.")
+    ] = False,
+    limit: Annotated[
+        int | None, typer.Option(help="Stop after this many unmatched releases.", min=1)
+    ] = None,
+    only: Annotated[str | None, typer.Option(help="Only releases under this label.")] = None,
+    auto_only: Annotated[
+        bool,
+        typer.Option(
+            "--auto-only",
+            help="Never ask: write automatic matches and leave the rest for a later run.",
+        ),
+    ] = False,
+    batch: Annotated[
+        int, typer.Option(help="Releases to decide before each confirmation.", min=1)
+    ] = BATCH_SIZE,
 ) -> None:
     """Match existing releases to Discogs release IDs."""
-    _not_implemented()
+    report = Report()
+    stopped = False
+    try:
+        config = load_config()
+        token = config.require_discogs_token()
+        # Checked before the database is opened, so that a wrong path creates nothing.
+        if not config.archive_dir.is_dir():
+            _fail(f"No archive directory at {config.archive_dir}")
+        with closing(db.connect(config.database)) as connection, DiscogsClient(token) as client:
+            report = backfill_archive(
+                connection,
+                config.archive_dir,
+                client,
+                ask=_ask,
+                echo=typer.echo,
+                redo=redo,
+                dry_run=dry_run,
+                limit=limit,
+                only=only,
+                auto_only=auto_only,
+                batch_size=batch,
+            )
+    except BackfillStopped as error:
+        typer.echo(str(error), err=True)
+        stopped = True
+    except (
+        BackfillError,
+        ConfigError,
+        DiscogsError,
+        MutagenError,
+        db.DatabaseError,
+        sqlite3.Error,
+        OSError,
+    ) as error:
+        _fail(str(error))
+    for warning in report.warnings:
+        typer.echo(f"warning: {warning}", err=True)
+    verb = "would match" if dry_run else "matched"
+    typer.echo(f"{verb} automatically: {report.auto}")
+    typer.echo(f"{verb} manually: {report.manual}")
+    typer.echo(f"skipped: {report.skipped}")
+    typer.echo(f"left for later: {report.left}")
+    typer.echo(f"already matched: {report.already}")
+    typer.echo(f"remaining: {report.remaining}")
+    if stopped:
+        raise typer.Exit(code=1)
 
 
 @app.command()
-def retag(path: Annotated[Path, typer.Argument(help="Release directory.")]) -> None:
+def retag(
+    path: Annotated[Path, typer.Argument(help="Release directory.")],
+    release_id: Annotated[
+        int | None,
+        typer.Option("--id", help="Discogs release ID, if the release has none yet.", min=1),
+    ] = None,
+    cover: Annotated[
+        bool, typer.Option("--cover", help="Embed the Discogs cover again and rewrite cover.jpg.")
+    ] = False,
+) -> None:
     """Review, retag and rename one existing release."""
-    _not_implemented()
+    try:
+        config = load_config()
+        token = config.require_discogs_token()
+        with closing(db.connect(config.database)) as connection, DiscogsClient(token) as client:
+            retag_release(
+                config,
+                connection,
+                path,
+                discogs_id=release_id,
+                fetch=lambda number: fetch_release(client, number),
+                download=client.download_image,
+                editor=tools.edit_file,
+                ask=_ask,
+                confirm=_confirm,
+                echo=typer.echo,
+                cover=cover,
+            )
+    except (
+        ConfigError,
+        DiscogsError,
+        RetagError,
+        ReviewError,
+        ToolError,
+        MutagenError,
+        db.DatabaseError,
+        sqlite3.Error,
+        OSError,
+    ) as error:
+        _fail(str(error))
 
 
 @app.command()
