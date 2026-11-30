@@ -1,0 +1,68 @@
+# spindle
+
+A command line tool that takes an audio CD from the drive to a tagged FLAC release in a music
+archive, using [Discogs](https://www.discogs.com) for metadata. It rips with `cdparanoia`, verifies
+the rip, encodes with `flac`, tags, and records what it did in a SQLite database.
+
+The project is at an early stage: the commands exist but are not implemented yet. See
+[docs/design.md](docs/design.md) for what they will do.
+
+## Requirements
+
+- Linux with a CD drive
+- [uv](https://docs.astral.sh/uv/) and Python 3.13 or later
+- `libdiscid`, `cdparanoia`, `flac` and `eject`
+
+On Arch Linux:
+
+```sh
+sudo pacman -S uv libdiscid cdparanoia flac util-linux
+```
+
+## Install
+
+```sh
+uv tool install git+https://github.com/jacderida/spindle
+spindle --help
+```
+
+To work on the code instead:
+
+```sh
+git clone git@github.com:jacderida/spindle.git
+cd spindle
+uv sync
+uv run spindle --help
+```
+
+## Configuration
+
+spindle reads `~/.config/spindle/config.toml`. Set `SPINDLE_CONFIG` to use a different file, which
+must then exist. Every key is optional; these are the defaults:
+
+```toml
+archive_dir = "/mnt/music/sorted/archive"
+staging_dir = "/mnt/music/incoming/wav"
+database    = "/mnt/music/sorted/spindle.db"
+device      = "/dev/sr0"
+read_offset = 6   # drive read offset in samples
+
+[discogs]
+token = "your-personal-access-token"   # no default
+```
+
+A Discogs token is needed only by commands that call Discogs. Create one under Settings, then
+Developers, on Discogs. The `DISCOGS_TOKEN` environment variable takes precedence over the file.
+Because the file holds a secret, restrict it with `chmod 600`.
+
+## Checks
+
+```sh
+uv run ruff check
+uv run ruff format --check
+uv run pytest
+```
+
+## Licence
+
+[MIT](LICENSE)
