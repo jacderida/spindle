@@ -48,7 +48,6 @@ def test_version() -> None:
     "args",
     [
         ["check", "1"],
-        ["rip", "1", "--disc", "2"],
         ["encode", "1"],
         ["tag", "1"],
         ["import", "1"],

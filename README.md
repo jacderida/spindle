@@ -10,6 +10,9 @@ The project is at an early stage. These commands are implemented:
   `--title`, lists matching CD releases on Discogs. `*` marks one in your collection.
 - `spindle collection sync` caches your Discogs collection. The first run fetches each CD to get its
   barcodes, so it takes about a minute for every 60 CDs.
+- `spindle rip <discogs-id> [--disc N]` rips the audio tracks of the disc in the drive into
+  `<staging_dir>/<discogs-id>/CD<N>/`. Until AccurateRip checking exists, every track is ripped
+  twice and the passes compared. `--force` replaces a completed rip.
 - `spindle db rebuild` records the releases already in the archive in the database.
 
 See [docs/design.md](docs/design.md) for what the other commands will do.

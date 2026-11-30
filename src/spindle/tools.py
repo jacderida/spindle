@@ -8,6 +8,8 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+Completed = subprocess.CompletedProcess[str]
+
 
 class ToolError(Exception):
     """An external program is missing or exited with a failure."""
@@ -34,9 +36,20 @@ def run(
         raise ToolError(message) from error
 
 
-def cdparanoia() -> None:
-    """Rip audio tracks from a disc."""
-    raise NotImplementedError
+def cdparanoia_query(device: str) -> subprocess.CompletedProcess[str]:
+    """Print the disc's audio tracks. cdparanoia writes the table to stderr."""
+    return run(["cdparanoia", "-d", device, "-Q"])
+
+
+def cdparanoia_rip_track(
+    device: str, track: int, output: Path, read_offset: int
+) -> subprocess.CompletedProcess[str]:
+    """Rip one audio track to a WAV file.
+
+    `-O` corrects the drive's read offset in samples. `-z` never skips a read error: it retries
+    instead. cdparanoia writes its progress and complaints to stderr.
+    """
+    return run(["cdparanoia", "-d", device, "-O", str(read_offset), "-z", "-w", str(track), output])
 
 
 def flac() -> None:
@@ -44,9 +57,9 @@ def flac() -> None:
     raise NotImplementedError
 
 
-def eject() -> None:
+def eject(device: str) -> None:
     """Eject the disc."""
-    raise NotImplementedError
+    run(["eject", device])
 
 
 def editor() -> None:
