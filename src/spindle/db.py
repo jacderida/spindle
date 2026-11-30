@@ -83,6 +83,9 @@ class DiscRow:
     cddb_id: str | None = None
     rip_log: str | None = None
     ripped_at: str | None = None
+    # None on a disc ripped before times were recorded; every time column is nullable for that
+    started_at: str | None = None  # when the rip began
+    seconds: float | None = None  # the whole rip, which is more than the sum of its tracks
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,6 +95,8 @@ class TrackRow:
     number: int
     crc32_pass1: int | None = None
     crc32_pass2: int | None = None
+    seconds_pass1: float | None = None  # the cdparanoia call alone, not the checksum after it
+    seconds_pass2: float | None = None
     ar_v1: int | None = None
     ar_v2: int | None = None
     ar_confidence: int | None = None
@@ -194,9 +199,23 @@ def _add_review_accepted_at(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE releases ADD COLUMN review_accepted_at TEXT")
 
 
+def _add_rip_times(connection: sqlite3.Connection) -> None:
+    for statement in (
+        "ALTER TABLE discs ADD COLUMN started_at TEXT",
+        "ALTER TABLE discs ADD COLUMN seconds REAL",
+        "ALTER TABLE tracks ADD COLUMN seconds_pass1 REAL",
+        "ALTER TABLE tracks ADD COLUMN seconds_pass2 REAL",
+    ):
+        connection.execute(statement)
+
+
 # Append to this list; never change a migration that has been merged. The position of a migration
 # is its schema version, stored in `PRAGMA user_version`.
-MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_initial_schema, _add_review_accepted_at]
+MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
+    _initial_schema,
+    _add_review_accepted_at,
+    _add_rip_times,
+]
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -278,12 +297,12 @@ def upsert_release(connection: sqlite3.Connection, row: ReleaseRow) -> ReleaseRo
             del values[managed]
 
         if existing is None:
-            values["created_at"] = values["updated_at"] = _now(connection)
+            values["created_at"] = values["updated_at"] = now(connection)
             release_id = _insert(connection, "releases", values)
         else:
             release_id = existing.id
             if any(getattr(existing, key) != value for key, value in values.items()):
-                values["updated_at"] = _now(connection)
+                values["updated_at"] = now(connection)
                 _update(connection, "releases", release_id, values)
 
         stored = get_release(connection, release_id)
@@ -338,7 +357,7 @@ def delete_release(connection: sqlite3.Connection, release_id: int) -> None:
 def save_review(connection: sqlite3.Connection, row: ReleaseRow, review_toml: str) -> ReleaseRow:
     """Store a review document the user has just accepted on a release row, new or existing."""
     with transaction(connection):
-        accepted = replace(row, review_toml=review_toml, review_accepted_at=_now(connection))
+        accepted = replace(row, review_toml=review_toml, review_accepted_at=now(connection))
         return upsert_release(connection, accepted)
 
 
@@ -351,7 +370,7 @@ def upsert_disc(connection: sqlite3.Connection, row: DiscRow) -> DiscRow:
     `ripped_at` is set to now if not given.
     """
     if row.ripped_at is None:
-        row = replace(row, ripped_at=_now(connection))
+        row = replace(row, ripped_at=now(connection))
     _upsert(connection, "discs", row, ("release_id", "number"))
     stored = _one(
         connection,
@@ -400,7 +419,7 @@ def list_tracks(connection: sqlite3.Connection, disc_id: int) -> list[TrackRow]:
 
 def upsert_collection_item(connection: sqlite3.Connection, row: CollectionRow) -> None:
     if row.synced_at is None:
-        row = replace(row, synced_at=_now(connection))
+        row = replace(row, synced_at=now(connection))
     _upsert(connection, "collection", row, ("discogs_id",))
 
 
@@ -425,12 +444,19 @@ def list_collection(connection: sqlite3.Connection) -> list[CollectionRow]:
     return _all(connection, CollectionRow, "SELECT * FROM collection ORDER BY discogs_id")
 
 
-# Helpers. Table and column names come only from this module, never from data.
+# Timestamps
 
 
-def _now(connection: sqlite3.Connection) -> str:
-    """The current UTC time in ISO 8601."""
+def now(connection: sqlite3.Connection) -> str:
+    """The current UTC time in ISO 8601.
+
+    Every timestamp comes from the database, so they are all written the same way, whatever
+    the caller.
+    """
     return connection.execute("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").fetchone()[0]
+
+
+# Helpers. Table and column names come only from this module, never from data.
 
 
 def _insert(connection: sqlite3.Connection, table: str, values: dict[str, Any]) -> int:
