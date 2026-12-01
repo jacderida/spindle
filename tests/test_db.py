@@ -124,11 +124,50 @@ def test_migration_keeps_rows_stored_before_rip_times_were_recorded(
     assert (release.title, release.path) == ("Old", "L/old")
     (stored,) = db.list_discs(connection, release.id)
     assert (stored.cddb_id, stored.ripped_at) == ("abc", "then")
-    assert (stored.started_at, stored.seconds) == (None, None)
+    assert (stored.started_at, stored.seconds, stored.ar_known) == (None, None, None)
     (track,) = db.list_tracks(connection, stored.id)
     assert (track.crc32_pass1, track.result) == (99, db.TrackResult.VERIFIED)
     assert (track.seconds_pass1, track.seconds_pass2) == (None, None)
     connection.close()
+
+
+def test_migration_keeps_rows_stored_before_accuraterip_knowledge_was_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A disc ripped at version 3 has no `ar_known`, and must come up with it null, not false."""
+    path = tmp_path / "spindle.db"
+    every = list(db.MIGRATIONS)
+    monkeypatch.setattr(db, "MIGRATIONS", every[:3])
+    connection = db.connect(path)
+    assert pragma(connection, "user_version") == 3
+    connection.execute(
+        "INSERT INTO releases (discogs_id, label, catno, album_artist, title, origin, "
+        "state, created_at, updated_at) VALUES (7, '', '', '', 'Old', 'cd', 'present', '', '')"
+    )
+    connection.execute(
+        "INSERT INTO discs (release_id, number, ar_id1, ripped_at) VALUES (1, 1, 'aa', 'then')"
+    )
+    connection.close()
+
+    monkeypatch.setattr(db, "MIGRATIONS", every)
+    connection = db.connect(path)
+    assert pragma(connection, "user_version") == len(every)
+    release = db.get_release_by_discogs_id(connection, 7)
+    (stored,) = db.list_discs(connection, release.id)
+    assert (stored.ar_id1, stored.ripped_at) == ("aa", "then")
+    assert stored.ar_known is None
+    connection.close()
+
+
+@pytest.mark.parametrize("known", [True, False, None])
+def test_accuraterip_knowledge_survives_a_round_trip(
+    connection: sqlite3.Connection, known: bool | None
+) -> None:
+    release = db.upsert_release(connection, db.ReleaseRow(discogs_id=1))
+    stored = db.upsert_disc(connection, db.DiscRow(release_id=release.id, number=1, ar_known=known))
+    assert stored.ar_known is known
+    (read_back,) = db.list_discs(connection, release.id)
+    assert read_back.ar_known is known
 
 
 def test_rip_times_are_stored_as_floats(connection: sqlite3.Connection) -> None:

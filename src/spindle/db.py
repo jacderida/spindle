@@ -83,9 +83,19 @@ class DiscRow:
     cddb_id: str | None = None
     rip_log: str | None = None
     ripped_at: str | None = None
+    # Whether AccurateRip holds any entry for the disc, where its own answer settled that: false
+    # means it was asked and has none, so `self-verified` is the best its tracks can reach. None
+    # means no answer was had — the lookup failed, was skipped, or predates this column — and
+    # must never be read as false.
+    ar_known: bool | None = None
     # None on a disc ripped before times were recorded; every time column is nullable for that
     started_at: str | None = None  # when the rip began
     seconds: float | None = None  # the whole rip, which is more than the sum of its tracks
+
+    def __post_init__(self) -> None:
+        # SQLite gives 0 or 1 back for a boolean column.
+        if self.ar_known is not None:
+            object.__setattr__(self, "ar_known", bool(self.ar_known))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -209,12 +219,17 @@ def _add_rip_times(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _add_accuraterip_known(connection: sqlite3.Connection) -> None:
+    connection.execute("ALTER TABLE discs ADD COLUMN ar_known INTEGER")
+
+
 # Append to this list; never change a migration that has been merged. The position of a migration
 # is its schema version, stored in `PRAGMA user_version`.
 MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     _initial_schema,
     _add_review_accepted_at,
     _add_rip_times,
+    _add_accuraterip_known,
 ]
 
 

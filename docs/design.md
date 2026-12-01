@@ -145,14 +145,34 @@ database rows from the backfill so they are recognised by ID.
 AccurateRip is queried from the table of contents before ripping starts, so the user is told in
 advance whether a second pass will be needed.
 
+A lookup has four outcomes, and what is said at the end of a rip turns on which:
+
+| Lookup | Meaning | Reported as |
+|---|---|---|
+| `found` | AccurateRip holds at least one entry for the disc | Tracks that still did not match are warned about, in colour |
+| `not-found` | It was asked and holds no entry | One plain line of fact: `self-verified` is the ceiling and nothing can be gained |
+| `failed` | The question could not be put, or the answer not trusted | One plain line saying so, and the tracks stay listed |
+| `not-asked` | `--no-accuraterip` | The same, saying AccurateRip was not consulted |
+
+Only `found` gives anything for a track to disagree with, so the other three all mean a second
+pass. They are not interchangeable: after `not-found` the disc can never do better than
+`self-verified`, while after `failed` or `not-asked` it could still be verified by asking again,
+and since the CDs are sold afterwards that chance does not come back. Nothing may therefore report
+a failed or skipped lookup as AccurateRip not having the disc. An `unverified` track is reported in
+every case.
+
+`discs.ar_known` records only what AccurateRip's own answer settled: true for `found`, false for
+`not-found`, and null for the other two, which must never be read as false. A disc ripped before
+the column existed is null as well, and is treated like any other unanswered disc.
+
 ## Database
 
 SQLite at `/mnt/music/sorted/spindle.db`.
 
 - `releases`: Discogs release ID, master ID, archive path, label, catalogue number, artist, title,
   origin, how it was matched, the saved review document, timestamps.
-- `discs`: release, disc number, table of contents, AccurateRip disc IDs, rip log, timestamps,
-  and how long the rip took.
+- `discs`: release, disc number, table of contents, AccurateRip disc IDs, whether AccurateRip has
+  an entry for the disc, rip log, timestamps, and how long the rip took.
 - `tracks`: disc, track number, CRC32 per pass, how long each of the first two passes took,
   AccurateRip checksums, verification result.
 - `collection`: a cache of the owner's Discogs collection.

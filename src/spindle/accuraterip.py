@@ -21,7 +21,7 @@ import numpy as np
 
 from spindle import __version__
 from spindle.toc import FRAMES_PER_SECOND, LEAD_IN_FRAMES, Toc
-from spindle.verify import DiscLookup, Pressing, TrackVerdict
+from spindle.verify import DiscLookup, LookupResult, Pressing, TrackVerdict
 
 BASE_URL = "http://www.accuraterip.com/accuraterip/"
 USER_AGENT = f"spindle/{__version__}"
@@ -202,12 +202,18 @@ class AccurateRipVerifier:
         self._timeout = timeout
 
     def lookup(self, toc: Toc) -> DiscLookup:
-        """Look the disc up. Any failure gives an unknown disc, never an exception."""
+        """Look the disc up. Any failure gives `FAILED`, never an exception.
+
+        Only an answer that AccurateRip gave and that could be trusted says the disc is not
+        there: a question that could not be put leaves the matter open, and a rip of that disc
+        could still be verified later.
+        """
         try:
             ids = disc_ids(*full_tracks(toc))
         except DiscIdError as error:
             return DiscLookup(
-                known=False, warning=f"cannot identify the disc to AccurateRip: {error}"
+                result=LookupResult.FAILED,
+                warning=f"cannot identify the disc to AccurateRip: {error}",
             )
         found = (f"{ids.id1:08x}", f"{ids.id2:08x}")
         url = self._base_url + ids.path
@@ -218,13 +224,15 @@ class AccurateRipVerifier:
                 response = client.get(url)
         except httpx.HTTPError as error:
             return DiscLookup(
-                known=False, disc_ids=found, warning=f"AccurateRip could not be reached: {error}"
+                result=LookupResult.FAILED,
+                disc_ids=found,
+                warning=f"AccurateRip could not be reached: {error}",
             )
         if response.status_code == 404:
-            return DiscLookup(known=False, disc_ids=found)
+            return DiscLookup(result=LookupResult.NOT_FOUND, disc_ids=found)
         if response.status_code != 200:
             return DiscLookup(
-                known=False,
+                result=LookupResult.FAILED,
                 disc_ids=found,
                 warning=f"AccurateRip answered {response.status_code} for {url}",
             )
@@ -232,12 +240,15 @@ class AccurateRipVerifier:
             pressings = parse_response(response.content, ids)
         except ResponseError as error:
             return DiscLookup(
-                known=False, disc_ids=found, warning=f"ignoring a bad AccurateRip response: {error}"
+                result=LookupResult.FAILED,
+                disc_ids=found,
+                warning=f"ignoring a bad AccurateRip response: {error}",
             )
         if not pressings:
-            return DiscLookup(known=False, disc_ids=found)
+            # A well-formed answer holding nothing is AccurateRip saying it has no entry.
+            return DiscLookup(result=LookupResult.NOT_FOUND, disc_ids=found)
         return DiscLookup(
-            known=True,
+            result=LookupResult.FOUND,
             pressings=len(pressings),
             confidence=max(max(p.confidences, default=0) for p in pressings),
             entries=tuple(pressings),

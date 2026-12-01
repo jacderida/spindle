@@ -22,7 +22,7 @@ from spindle.accuraterip import (
     parse_response,
 )
 from spindle.toc import Toc, TocTrack
-from spindle.verify import DiscLookup, Pressing
+from spindle.verify import DiscLookup, LookupResult, Pressing
 
 FIXTURES = Path(__file__).parent / "fixtures" / "accuraterip"
 MASK = 0xFFFFFFFF
@@ -195,14 +195,14 @@ def test_data_track_first_is_left_out_of_the_ids() -> None:
         {"drive_offsets": (150, 1150, 9999)},  # an extra track not where libdiscid puts the gap
     ],
 )
-def test_disagreeing_tables_of_contents_give_an_unknown_disc(change) -> None:
+def test_disagreeing_tables_of_contents_give_a_failed_lookup(change) -> None:
     toc, _ = make_toc([1000, 5000])
     toc = Toc(**{**toc.__dict__, **change})
 
     with respx.mock:  # any request would fail the test
         lookup = AccurateRipVerifier().lookup(toc)
 
-    assert not lookup.known
+    assert lookup.result is LookupResult.FAILED
     assert lookup.warning.startswith("cannot identify the disc to AccurateRip")
 
 
@@ -280,19 +280,19 @@ def test_lookup_known_disc(service) -> None:
 
     lookup = AccurateRipVerifier().lookup(make_toc(THREE_TRACKS)[0])
 
-    assert (lookup.known, lookup.pressings, lookup.confidence) == (True, 2, 14)
+    assert (lookup.result, lookup.pressings, lookup.confidence) == (LookupResult.FOUND, 2, 14)
     assert lookup.disc_ids == ("00084264", "001cc184")
     assert lookup.warning is None
     assert route.calls.last.request.headers["User-Agent"] == f"spindle/{__version__}"
     assert str(route.calls.last.request.url) == BASE_URL + THREE_TRACKS_PATH
 
 
-def test_lookup_404_is_an_unknown_disc(service) -> None:
+def test_lookup_404_is_an_answer_that_there_is_no_entry(service) -> None:
     service.get(THREE_TRACKS_PATH).respond(404)
 
     lookup = AccurateRipVerifier().lookup(make_toc(THREE_TRACKS)[0])
 
-    assert (lookup.known, lookup.warning) == (False, None)
+    assert (lookup.result, lookup.warning) == (LookupResult.NOT_FOUND, None)
     assert lookup.disc_ids == ("00084264", "001cc184")
 
 
@@ -305,11 +305,13 @@ def test_lookup_404_is_an_unknown_disc(service) -> None:
         ({"return_value": httpx.Response(200, content=b"<html>")}, "bad AccurateRip response"),
     ],
 )
-def test_lookup_failure_is_an_unknown_disc_with_a_warning(service, respond, warning) -> None:
+def test_lookup_failure_is_not_an_answer_about_the_disc(service, respond, warning) -> None:
+    """A lookup that fails must not read as AccurateRip having no entry for the disc."""
     service.get(THREE_TRACKS_PATH).mock(**respond)
 
     lookup = AccurateRipVerifier().lookup(make_toc(THREE_TRACKS)[0])
 
+    assert lookup.result is LookupResult.FAILED
     assert not lookup.known
     assert warning in lookup.warning
 
@@ -413,7 +415,7 @@ def test_verify_matches_v1_or_v2(tmp_path) -> None:
     toc, _ = make_toc([14, 14, 14])
 
     verdicts = AccurateRipVerifier().verify(
-        toc, wavs, DiscLookup(known=True, pressings=2, confidence=9, entries=entries)
+        toc, wavs, DiscLookup(result=LookupResult.FOUND, pressings=2, confidence=9, entries=entries)
     )
 
     assert [(v.track, v.verified, v.confidence) for v in verdicts] == [
@@ -434,7 +436,7 @@ def test_verify_ignores_unconfirmed_and_zero_checksums(tmp_path) -> None:
     toc, _ = make_toc([14, 14, 14])
 
     verdicts = AccurateRipVerifier().verify(
-        toc, [wavs[0], silence, wavs[2]], DiscLookup(known=True, entries=entries)
+        toc, [wavs[0], silence, wavs[2]], DiscLookup(result=LookupResult.FOUND, entries=entries)
     )
 
     assert [v.verified for v in verdicts] == [False, False, False]
@@ -445,7 +447,7 @@ def test_verify_unknown_disc_still_records_checksums(tmp_path) -> None:
     wavs = three_wavs(tmp_path)
     toc, _ = make_toc([14, 14, 14])
 
-    verdicts = AccurateRipVerifier().verify(toc, wavs, DiscLookup(known=False))
+    verdicts = AccurateRipVerifier().verify(toc, wavs, DiscLookup(result=LookupResult.NOT_FOUND))
 
     assert [v.verified for v in verdicts] == [False] * 3
     assert [(v.ar_v1, v.ar_v2) for v in verdicts] == computed(wavs)
