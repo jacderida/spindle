@@ -20,7 +20,7 @@ from spindle import db, tools
 from spindle.config import Config
 from spindle.duration import format_duration
 from spindle.toc import FRAMES_PER_SECOND, Toc, TocTrack, read_toc
-from spindle.verify import DiscLookup, TrackVerdict, Verifier
+from spindle.verify import DiscLookup, LookupResult, TrackVerdict, Verifier
 
 RIP_JSON = "rip.json"
 LOG_NAME = "rip.log"  # written only when a rip fails
@@ -64,9 +64,9 @@ class RipReport:
     directory: Path
     disc: int
     tracks: list[TrackRip]
-    # Whether AccurateRip knew the disc. It had no entries for an unknown one, so nothing could
-    # ever have agreed with it and `self-verified` is the best its tracks can reach.
-    accuraterip_known: bool
+    # What asking AccurateRip came to. Only `FOUND` gave anything for a track to disagree with,
+    # and only `NOT_FOUND` means the disc can never do better than `self-verified`.
+    accuraterip: LookupResult
 
     def summary(self) -> str:
         counts = [
@@ -151,7 +151,7 @@ def rip_disc(
             (directory / LOG_NAME).write_text("\n".join(log), encoding="utf-8")
         raise
     echo(f"Disc {disc} took {format_duration(seconds)} in total")
-    return RipReport(directory, disc, tracks, lookup.known)
+    return RipReport(directory, disc, tracks, lookup.result)
 
 
 def checksum(path: Path, sectors: int) -> int:
@@ -176,8 +176,14 @@ def checksum(path: Path, sectors: int) -> int:
 
 
 def describe_lookup(lookup: DiscLookup) -> str:
-    if not lookup.known:
-        return "AccurateRip: unknown disc, two passes needed"
+    """What to say before ripping. Every result but `FOUND` means a second pass."""
+    match lookup.result:
+        case LookupResult.NOT_FOUND:
+            return "AccurateRip: unknown disc, two passes needed"
+        case LookupResult.FAILED:
+            return "AccurateRip: the disc could not be looked up, two passes needed"
+        case LookupResult.NOT_ASKED:
+            return "AccurateRip: not consulted, two passes needed"
     # Several entries can come from one pressing: v1 and v2 checksums are submitted separately.
     return (
         f"AccurateRip: known disc, {lookup.pressings} pressings, "
@@ -279,8 +285,9 @@ def _finish(
         "seconds": seconds,
         "toc": toc.to_dict(),
         "accuraterip_ids": list(lookup.disc_ids) if lookup.disc_ids else None,
-        # The IDs are computed for an unknown disc too, so they do not say whether it was found.
-        "accuraterip_known": lookup.known,
+        # The IDs are computed whenever the table of contents allows it, so they do not say
+        # whether the disc was found, or even whether AccurateRip was reached.
+        "accuraterip_result": lookup.result,
         "tracks": [
             {
                 "number": track.track.number,
@@ -340,7 +347,7 @@ def _record(
             toc_json=json.dumps(toc.to_dict()),
             ar_id1=ar_id1,
             ar_id2=ar_id2,
-            ar_known=lookup.known,
+            ar_known=recorded_knowledge(lookup),
             cddb_id=toc.freedb_id,
             rip_log=log,
             started_at=started_at,
@@ -365,6 +372,17 @@ def _record(
                 result=track.result,
             ),
         )
+
+
+def recorded_knowledge(lookup: DiscLookup) -> bool | None:
+    """Whether AccurateRip holds an entry for the disc, where its own answer settled that.
+
+    A lookup that failed or was never made leaves this null rather than false, so that nothing
+    later reads it as "AccurateRip does not have this disc".
+    """
+    if lookup.result in (LookupResult.FOUND, LookupResult.NOT_FOUND):
+        return lookup.known
+    return None
 
 
 def _remove_passes(directory: Path) -> None:

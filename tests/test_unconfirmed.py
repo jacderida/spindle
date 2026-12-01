@@ -23,6 +23,9 @@ RESET = "\x1b[0m"
 SELF_VERIFIED_ADVICE = (
     "A self-verified track read the same way twice, but no AccurateRip entry agrees."
 )
+UNCONFIRMED_ADVICE = (
+    "A self-verified track read the same way twice, but AccurateRip has not confirmed it."
+)
 UNVERIFIED_ADVICE = "An unverified track never read the same way twice at all."
 
 
@@ -39,7 +42,11 @@ def plain(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def seed(connection: sqlite3.Connection, *discs: tuple[bool | None, list[str]]) -> None:
-    """Record a release, one `(whether AccurateRip knew the disc, its track results)` per disc."""
+    """Record a release, one `(what AccurateRip's answer settled, its track results)` per disc.
+
+    `True` is an entry held, `False` is an answer that there is none, and `None` is no answer at
+    all: a lookup that failed, one that was skipped, or a disc ripped before it was recorded.
+    """
     row = db.upsert_release(connection, db.ReleaseRow(discogs_id=RELEASE, origin="cd"))
     for number, (known, results) in enumerate(discs, 1):
         disc = db.upsert_disc(
@@ -124,13 +131,38 @@ def test_an_unknown_release_says_nothing(connection: sqlite3.Connection) -> None
     assert release_block(connection, RELEASE, None) == ""
 
 
-def test_a_disc_ripped_before_this_was_recorded_is_taken_as_known(
+def test_a_disc_with_no_recorded_answer_keeps_its_tracks_listed(
     connection: sqlite3.Connection, plain: None
 ) -> None:
-    # `ar_known` is null on every disc ripped before the column existed. A real mismatch there
-    # must not be dropped, so those discs keep the block.
+    """Null covers a failed lookup, a skipped one, and a disc ripped before the column existed.
+
+    All three leave the tracks genuinely unconfirmed, so they stay listed — but nothing may claim
+    that AccurateRip has no entry, or that one was looked at and disagreed.
+    """
     seed(connection, (None, ["self-verified"]))
-    assert release_block(connection, RELEASE, None).splitlines()[0] == HEADING
+
+    block = release_block(connection, RELEASE, None)
+
+    assert block.splitlines() == [
+        HEADING,
+        "  CD1 track 1  self-verified",
+        UNCONFIRMED_ADVICE,
+        f"Consider cleaning the disc and re-ripping with `spindle rip {RELEASE} --disc 1 --force`.",
+    ]
+    assert "AccurateRip does not know" not in block
+    assert SELF_VERIFIED_ADVICE not in block
+
+
+def test_both_advice_sentences_appear_where_the_discs_differ(
+    connection: sqlite3.Connection, plain: None
+) -> None:
+    # CD1's entry was looked at and disagreed; CD2 was never answered for. Both are true, and
+    # neither sentence may be told of the other's disc.
+    seed(connection, (True, ["self-verified"]), (None, ["self-verified"]))
+
+    advice = release_block(connection, RELEASE, None).splitlines()[3:5]
+
+    assert advice == [SELF_VERIFIED_ADVICE, UNCONFIRMED_ADVICE]
 
 
 # A disc AccurateRip does not know

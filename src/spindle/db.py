@@ -83,9 +83,10 @@ class DiscRow:
     cddb_id: str | None = None
     rip_log: str | None = None
     ripped_at: str | None = None
-    # Whether AccurateRip held any entry for the disc. A disc it does not know has no entries for
-    # anything to match, so `self-verified` is the best result its tracks can reach. None on a
-    # disc ripped before this was recorded, where the two cannot be told apart.
+    # Whether AccurateRip holds any entry for the disc, where its own answer settled that: false
+    # means it was asked and has none, so `self-verified` is the best its tracks can reach. None
+    # means no answer was had — the lookup failed, was skipped, or predates this column — and
+    # must never be read as false.
     ar_known: bool | None = None
     # None on a disc ripped before times were recorded; every time column is nullable for that
     started_at: str | None = None  # when the rip began

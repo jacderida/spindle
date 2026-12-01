@@ -27,7 +27,7 @@ from spindle.cli import app
 from spindle.config import Config
 from spindle.rip import RipError, RipReport, rip_disc
 from spindle.toc import Toc, TocError, read_toc
-from spindle.verify import DiscLookup, NullVerifier, TrackVerdict, Verifier
+from spindle.verify import DiscLookup, LookupResult, NullVerifier, TrackVerdict, Verifier
 
 SECTORS = 2  # per track, to keep the WAVs tiny
 RELEASE = 123
@@ -214,7 +214,7 @@ def test_clean_rip(drive, config, connection, rip, messages) -> None:
         "03.wav",
         "rip.json",
     ]
-    assert messages[0] == "AccurateRip: unknown disc, two passes needed"
+    assert messages[0] == "AccurateRip: not consulted, two passes needed"
     assert drive.ripped() == [1, 2, 3, 1, 2, 3]
     assert drive.calls[1][:-1] == [
         "cdparanoia",
@@ -293,7 +293,7 @@ def test_never_agreeing_track_can_be_kept(drive, config, connection, rip) -> Non
 
 class AllVerified:
     def lookup(self, toc: Toc) -> DiscLookup:
-        return DiscLookup(known=True, pressings=3, confidence=14)
+        return DiscLookup(result=LookupResult.FOUND, pressings=3, confidence=14)
 
     def verify(self, toc: Toc, wavs: list[Path], lookup: DiscLookup) -> list[TrackVerdict]:
         assert [wav.name for wav in wavs] == ["01.wav", "02.wav", "03.wav"]
@@ -586,6 +586,70 @@ def test_cli_rip_still_lists_an_unverified_track_on_an_unknown_disc(
     ]
 
 
+def test_cli_rip_does_not_claim_an_unknown_disc_when_the_lookup_failed(
+    drive, accuraterip, config, monkeypatch, connection
+) -> None:
+    """A failed lookup is not an answer: the disc may yet be verifiable, and the CD is sold."""
+    use_config(config, monkeypatch)
+    accuraterip.routes.clear()
+    accuraterip.get(url__regex=r".*").mock(side_effect=httpx.ConnectError("no route to host"))
+
+    result = CliRunner().invoke(app, ["rip", str(RELEASE)])
+
+    assert result.exit_code == 0, result.output
+    assert "AccurateRip does not know" not in result.output
+    # The tracks stay listed, since they are genuinely unconfirmed, and nothing claims that an
+    # entry was looked at and disagreed.
+    assert after_the_summary(result.output) == [
+        "AccurateRip could not be asked about this disc, so nothing here is confirmed either "
+        "way; it is worth ripping it again while the CD is to hand.",
+        "Not confirmed by AccurateRip:",
+        "  CD1 track 1  self-verified",
+        "  CD1 track 2  self-verified",
+        "  CD1 track 3  self-verified",
+        "A self-verified track read the same way twice, but AccurateRip has not confirmed it.",
+        f"Consider cleaning the disc and re-ripping with `spindle rip {RELEASE} --disc 1 --force`.",
+    ]
+
+
+def test_a_failed_lookup_records_no_knowledge_at_all(
+    drive, accuraterip, config, connection, rip, tmp_path
+) -> None:
+    """`ar_known` must stay null, or the false claim is replayed from the database for ever."""
+    accuraterip.routes.clear()
+    accuraterip.get(url__regex=r".*").mock(side_effect=httpx.ConnectError("no route to host"))
+
+    report = rip(verifier=AccurateRipVerifier())
+
+    assert report.accuraterip is LookupResult.FAILED
+    assert stored_disc(connection).ar_known is None
+    assert read_json(config)["accuraterip_result"] == "failed"
+
+
+def test_cli_rip_without_accuraterip_says_it_was_not_consulted(drive, config, monkeypatch) -> None:
+    use_config(config, monkeypatch)
+
+    with respx.mock:  # any request would fail the test
+        result = CliRunner().invoke(app, ["rip", str(RELEASE), "--no-accuraterip"])
+
+    assert result.exit_code == 0, result.output
+    assert "AccurateRip does not know" not in result.output
+    assert after_the_summary(result.output)[0] == (
+        "AccurateRip was not consulted for this disc, so nothing here is confirmed either way."
+    )
+
+
+def test_not_consulting_accuraterip_records_no_knowledge_at_all(
+    drive, config, connection, rip
+) -> None:
+    with respx.mock:  # any request would fail the test
+        report = rip()  # NullVerifier
+
+    assert report.accuraterip is LookupResult.NOT_ASKED
+    assert stored_disc(connection).ar_known is None
+    assert read_json(config)["accuraterip_result"] == "not-asked"
+
+
 def test_cli_rip_says_nothing_when_every_track_is_verified(
     drive, accuraterip, long_tracks, config, monkeypatch, tmp_path
 ) -> None:
@@ -695,20 +759,21 @@ def test_accuraterip_match_takes_one_pass(
     assert (disc.ar_id1, disc.ar_id2) == (f"{ids.id1:08x}", f"{ids.id2:08x}")
     assert disc.toc_json and disc.cddb_id and disc.rip_log
     assert read_json(config)["accuraterip_ids"] == [disc.ar_id1, disc.ar_id2]
-    assert (disc.ar_known, read_json(config)["accuraterip_known"]) == (True, True)
+    assert (disc.ar_known, read_json(config)["accuraterip_result"]) == (True, "found")
 
 
-def test_an_unknown_disc_is_recorded_as_unknown(
+def test_a_disc_accuraterip_has_no_entry_for_is_recorded_as_such(
     drive, accuraterip, long_tracks, config, connection, rip, tmp_path
 ) -> None:
-    # The disc IDs are computed for an unknown disc too, so they cannot stand in for this.
+    # The fixture answers 404, which is AccurateRip saying it has no entry. The disc IDs are
+    # computed for that disc too, so they cannot stand in for this.
     report = rip(verifier=AccurateRipVerifier())
 
-    assert report.accuraterip_known is False
+    assert report.accuraterip is LookupResult.NOT_FOUND
     disc = stored_disc(connection)
     assert disc.ar_known is False
     assert (disc.ar_id1, disc.ar_id2) != (None, None)
-    assert read_json(config)["accuraterip_known"] is False
+    assert read_json(config)["accuraterip_result"] == "not-found"
 
 
 def test_accuraterip_mismatch_rips_that_track_again(
@@ -747,7 +812,7 @@ def test_cli_rip_survives_accuraterip_failure(drive, accuraterip, config, monkey
 
     assert result.exit_code == 0, result.output
     assert "Warning: AccurateRip could not be reached: no route to host" in result.output
-    assert "AccurateRip: unknown disc, two passes needed" in result.output
+    assert "AccurateRip: the disc could not be looked up, two passes needed" in result.output
     assert drive.ripped() == [1, 2, 3, 1, 2, 3]
 
 
@@ -773,7 +838,7 @@ def test_unreadable_drive_toc_gives_an_unknown_disc(
 
     assert messages[0].startswith("Warning: cannot identify the disc to AccurateRip")
     assert "Permission denied" in messages[0]
-    assert messages[1] == "AccurateRip: unknown disc, two passes needed"
+    assert messages[1] == "AccurateRip: the disc could not be looked up, two passes needed"
     assert drive.ripped() == [1, 2, 3, 1, 2, 3]
     assert not accuraterip.calls
     assert "Permission denied" in read_json(config)["toc"]["drive_error"]
