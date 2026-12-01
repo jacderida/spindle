@@ -12,6 +12,7 @@ from mutagen.flac import FLAC, Picture
 from spindle import db
 from spindle.config import Config
 from spindle.model import Disc, Release, Track
+from spindle.normalise import release_from_json
 from spindle.retag import RetagError, retag_release
 from spindle.review import ReviewAborted
 
@@ -170,6 +171,33 @@ def test_edit_renames_files_and_directory(harness: Harness) -> None:
     assert (rows[0].path, rows[0].discogs_id) == (NEW, RELEASE)
     assert (rows[0].album_artist, rows[0].label) == ("DJ Stingray", "DJ Records")
     assert "DJ Stingray" in rows[0].review_toml
+
+
+def test_a_master_year_later_than_the_pressing_year_does_not_reach_date(
+    harness: Harness,
+) -> None:
+    """Retag takes the shared metadata path, so the rule applies to it as well."""
+    harness.fetched = release_from_json(
+        {
+            "id": RELEASE,
+            "master_id": 9,
+            "title": "Aqua Team",
+            "year": 2000,
+            "artists": [{"name": "Dj Stingray", "anv": "", "join": ""}],
+            "labels": [{"name": "Dj Records", "catno": "DJ 1"}],
+            "tracklist": [
+                {"position": "1", "type_": "track", "title": "One"},
+                {"position": "2", "type_": "track", "title": "Two"},
+            ],
+        },
+        2018,  # the master's year, later than the 2000 pressing
+    )
+    harness.tagged("One", "Two", DATE="2018")
+
+    target = harness.retag()
+
+    assert FLAC(target / "01 - One.flac")["DATE"] == ["2000"]
+    assert "Note: the Discogs master gives 2018" in "\n".join(harness.output)
 
 
 def test_id_is_put_on_the_row_by_path_before_review(harness: Harness) -> None:

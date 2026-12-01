@@ -156,6 +156,36 @@ def test_years() -> None:
     assert release_from_json({**data, "master_id": 0}).master_id is None
 
 
+@pytest.mark.parametrize(
+    ("master_year", "original_year", "later_master_year"),
+    [
+        # The music cannot have been released after the disc that carries it.
+        (2018, 2004, 2018),
+        (1966, 1966, None),  # the normal repress case
+        (2004, 2004, None),  # equal years are fine and need no explanation
+        (None, 2004, None),  # no master, or a master with no year
+    ],
+)
+def test_a_master_year_later_than_the_pressing_year_is_not_the_original_year(
+    master_year: int | None, original_year: int, later_master_year: int | None
+) -> None:
+    release = release_from_json({"id": 1, "title": "T", "year": 2004}, master_year)
+    assert (release.original_year, release.later_master_year) == (
+        original_year,
+        later_master_year,
+    )
+
+
+def test_a_master_year_is_used_when_the_pressing_year_is_unknown() -> None:
+    release = release_from_json({"id": 1, "title": "T"}, 1966)
+    assert (release.year, release.original_year, release.later_master_year) == (None, 1966, None)
+
+
+def test_neither_year_leaves_both_unknown() -> None:
+    release = release_from_json({"id": 1, "title": "T"})
+    assert (release.year, release.original_year, release.later_master_year) == (None, None, None)
+
+
 def test_genres_then_styles_without_duplicates() -> None:
     release = build(genres=["Electronic", "Rock"], styles=["IDM", "Rock", " Techno "])
     assert release.genres == ["Electronic", "Rock", "IDM", "Techno"]

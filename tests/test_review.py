@@ -267,6 +267,59 @@ def test_a_release_in_the_archive_keeps_its_description(session: Session) -> Non
     assert row.review_toml == release().to_toml()
 
 
+def reissue() -> Release:
+    """A 2004 pressing whose Discogs master gives an impossible 2018."""
+    return replace(release(), year=2004, original_year=2004, later_master_year=2018)
+
+
+def test_a_master_year_later_than_the_pressing_year_is_explained_once(session: Session) -> None:
+    session.fetched = reissue()
+    session.answers = ["a"]
+    assert session.run({1: 2}).original_year == 2004
+    assert session.printed.count("Note: the Discogs master gives 2018") == 1
+    assert "later than this 2004 pressing, so the pressing year is used for DATE" in session.printed
+    assert "Change original_year in the review if you know better." in session.printed
+
+
+def test_an_earlier_or_equal_master_year_is_not_explained(session: Session) -> None:
+    session.answers = ["a"]  # 1995 on a 1997 pressing: the normal repress case
+    session.run({1: 2})
+    assert "Note: the Discogs master" not in session.printed
+
+
+def test_a_hand_corrected_original_year_wins(session: Session) -> None:
+    session.fetched = reissue()
+    session.answers = ["e", "a"]
+    session.edits = [lambda text: text.replace("original_year = 2004", "original_year = 2018")]
+    result = session.run({1: 2})
+    assert result.original_year == 2018
+    # The note is in the file being edited too, where the correction is made.
+    assert "# Note: the Discogs master gives 2018" in session.opened[0]
+    # Said once: the summary printed after the edit no longer has anything to explain.
+    assert session.printed.count("Note: the Discogs master gives 2018") == 1
+    assert Release.from_toml(session.row().review_toml).original_year == 2018
+
+
+def test_a_saved_review_keeps_a_hand_corrected_original_year(session: Session) -> None:
+    session.fetched = reissue()
+    session.answers = ["e", "a", "a"]
+    session.edits = [lambda text: text.replace("original_year = 2004", "original_year = 2018")]
+    session.run({1: 2})
+    session.output.clear()
+    assert session.run({1: 2}).original_year == 2018
+    assert session.fetches == 1
+    assert "Note: the Discogs master" not in session.printed
+
+
+def test_a_mismatch_shows_the_year_note_in_the_editor(session: Session) -> None:
+    session.fetched = replace(reissue(), discs=release(3).discs)
+    session.edits = [drop_track("Song 1.2")]
+    session.answers = ["a"]
+    session.run({1: 2})
+    assert "# TO FIX: Disc 1 has 2 audio tracks" in session.opened[0]
+    assert "# Note: the Discogs master gives 2018" in session.opened[0]
+
+
 def test_the_given_id_is_kept(session: Session) -> None:
     session.fetched = replace(release(), discogs_id=1)
     session.answers = ["a"]

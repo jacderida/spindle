@@ -35,6 +35,11 @@ class Release:
     title: str
     year: int | None = None  # of this pressing
     original_year: int | None = None
+    # The master's year when it was later than the pressing year, and so was not used as the
+    # original year. It explains one line of the review summary and is deliberately not part of
+    # the review document: once the owner has seen the note and can correct `original_year` by
+    # hand, it has done its job, and a hand-corrected year must never be second-guessed.
+    later_master_year: int | None = None
     genres: list[str] = field(default_factory=list)
     discs: list[Disc] = field(default_factory=list)
     cover_url: str | None = None
