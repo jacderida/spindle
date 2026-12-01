@@ -183,24 +183,24 @@ def test_two_discs(world: World, web: respx.MockRouter) -> None:
     assert world.events[-1] == "eject"
     assert "flac" not in world.events
     assert world.archived() == []
-    # The unknown disc leaves every track self-verified, so each rip is followed by the block.
-    assert "Not confirmed by AccurateRip:\n  CD1 track 1  Artist - Song 1-1" in first.output
+    # AccurateRip does not know the disc, so each rip is followed by a line of fact and no more.
+    assert "Not confirmed by AccurateRip:" not in first.output
+    assert (
+        "AccurateRip does not know this disc; all 2 tracks were self-verified by two passes."
+        in first.output
+    )
 
     world.events.clear()
     second = world.add("--id", str(RELEASE), "--disc", "2")
     assert "Using the accepted review" in second.output
     assert world.asked() == []
-    # Last of all, after the import, every disc of the release: CD2's own rip printed a block
-    # of its own earlier, and CD1's is from the run before.
-    assert second.output.index("Imported to") < second.output.rindex("Not confirmed")
-    assert second.output.splitlines()[-7:] == [
-        "Not confirmed by AccurateRip:",
-        "  CD1 track 1  Artist - Song 1-1  self-verified",
-        "  CD1 track 2  Artist - Song 1-2  self-verified",
-        "  CD2 track 1  Artist - Song 2-1  self-verified",
-        "  CD2 track 2  Artist - Song 2-2  self-verified",
-        "A self-verified track read the same way twice, but no AccurateRip entry agrees.",
-        f"Consider cleaning the disc and re-ripping with `spindle rip {RELEASE} --disc 1 --force`.",
+    # Last of all, after the import, every disc of the release: neither disc was known to
+    # AccurateRip, so each gives its own line and nothing is warned about.
+    assert "Not confirmed by AccurateRip:" not in second.output
+    assert second.output.index("Imported to") < second.output.rindex("AccurateRip does not know")
+    assert second.output.splitlines()[-2:] == [
+        "AccurateRip does not know CD1; all 2 tracks were self-verified by two passes.",
+        "AccurateRip does not know CD2; all 2 tracks were self-verified by two passes.",
     ]
     assert [name for name in world.archived() if "CD2" in name] == [
         f"{TARGET}/CD2/01 - Song 2-1.flac",

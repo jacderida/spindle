@@ -64,6 +64,9 @@ class RipReport:
     directory: Path
     disc: int
     tracks: list[TrackRip]
+    # Whether AccurateRip knew the disc. It had no entries for an unknown one, so nothing could
+    # ever have agreed with it and `self-verified` is the best its tracks can reach.
+    accuraterip_known: bool
 
     def summary(self) -> str:
         counts = [
@@ -148,7 +151,7 @@ def rip_disc(
             (directory / LOG_NAME).write_text("\n".join(log), encoding="utf-8")
         raise
     echo(f"Disc {disc} took {format_duration(seconds)} in total")
-    return RipReport(directory, disc, tracks)
+    return RipReport(directory, disc, tracks, lookup.known)
 
 
 def checksum(path: Path, sectors: int) -> int:
@@ -276,6 +279,8 @@ def _finish(
         "seconds": seconds,
         "toc": toc.to_dict(),
         "accuraterip_ids": list(lookup.disc_ids) if lookup.disc_ids else None,
+        # The IDs are computed for an unknown disc too, so they do not say whether it was found.
+        "accuraterip_known": lookup.known,
         "tracks": [
             {
                 "number": track.track.number,
@@ -335,6 +340,7 @@ def _record(
             toc_json=json.dumps(toc.to_dict()),
             ar_id1=ar_id1,
             ar_id2=ar_id2,
+            ar_known=lookup.known,
             cddb_id=toc.freedb_id,
             rip_log=log,
             started_at=started_at,

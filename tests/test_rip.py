@@ -516,7 +516,7 @@ def test_cli_rip_never_ejects(drive, accuraterip, config, monkeypatch) -> None:
     result = CliRunner().invoke(app, ["rip", str(RELEASE), "--disc", "2", "--no-eject"])
 
     assert result.exit_code == 0, result.output
-    # The unknown disc leaves every track self-verified, so the summary is followed by the block.
+    # AccurateRip does not know the disc, so the summary is followed by the line of fact alone.
     assert summary_line(result.output).startswith("Disc 2 ripped: 3 tracks")
     assert {call[0] for call in drive.calls} == {"cdparanoia"}
 
@@ -552,6 +552,40 @@ def test_cli_rip_warns_last_about_an_unconfirmed_track(
     ]
 
 
+def test_cli_rip_states_the_fact_about_a_disc_accuraterip_does_not_know(
+    drive, accuraterip, config, monkeypatch
+) -> None:
+    use_config(config, monkeypatch)  # the fixture answers 404, so the disc is unknown
+
+    result = CliRunner().invoke(app, ["rip", str(RELEASE)])
+
+    assert result.exit_code == 0, result.output
+    assert "3 self-verified" in summary_line(result.output)
+    # Nothing can ever have agreed with an unknown disc, so there is no warning and no advice.
+    assert after_the_summary(result.output) == [
+        "AccurateRip does not know this disc; all 3 tracks were self-verified by two passes."
+    ]
+    assert "\x1b" not in result.output
+
+
+def test_cli_rip_still_lists_an_unverified_track_on_an_unknown_disc(
+    drive, accuraterip, config, monkeypatch
+) -> None:
+    use_config(config, monkeypatch)
+    drive.variants[2] = [1, 2, 3, 4, 5]  # no two passes of track 2 ever agree
+
+    result = CliRunner().invoke(app, ["rip", str(RELEASE)], input="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert after_the_summary(result.output) == [
+        "AccurateRip does not know this disc; 2 of its 3 tracks were self-verified by two passes.",
+        "Not confirmed by AccurateRip:",
+        "  CD1 track 2  unverified",
+        "An unverified track never read the same way twice at all.",
+        f"Consider cleaning the disc and re-ripping with `spindle rip {RELEASE} --disc 1 --force`.",
+    ]
+
+
 def test_cli_rip_says_nothing_when_every_track_is_verified(
     drive, accuraterip, long_tracks, config, monkeypatch, tmp_path
 ) -> None:
@@ -570,9 +604,10 @@ def test_cli_rip_says_nothing_when_every_track_is_verified(
     [(True, None, True), (False, None, False), (True, "1", False)],
 )
 def test_cli_rip_colours_the_block_only_when_it_should(
-    drive, accuraterip, config, monkeypatch, colour, no_color, styled
+    drive, accuraterip, long_tracks, config, monkeypatch, tmp_path, colour, no_color, styled
 ) -> None:
     use_config(config, monkeypatch)
+    known_disc(accuraterip, tmp_path, wrong=2)  # only a known disc can give a block at all
     if no_color is not None:
         monkeypatch.setenv("NO_COLOR", no_color)
 
@@ -660,6 +695,20 @@ def test_accuraterip_match_takes_one_pass(
     assert (disc.ar_id1, disc.ar_id2) == (f"{ids.id1:08x}", f"{ids.id2:08x}")
     assert disc.toc_json and disc.cddb_id and disc.rip_log
     assert read_json(config)["accuraterip_ids"] == [disc.ar_id1, disc.ar_id2]
+    assert (disc.ar_known, read_json(config)["accuraterip_known"]) == (True, True)
+
+
+def test_an_unknown_disc_is_recorded_as_unknown(
+    drive, accuraterip, long_tracks, config, connection, rip, tmp_path
+) -> None:
+    # The disc IDs are computed for an unknown disc too, so they cannot stand in for this.
+    report = rip(verifier=AccurateRipVerifier())
+
+    assert report.accuraterip_known is False
+    disc = stored_disc(connection)
+    assert disc.ar_known is False
+    assert (disc.ar_id1, disc.ar_id2) != (None, None)
+    assert read_json(config)["accuraterip_known"] is False
 
 
 def test_accuraterip_mismatch_rips_that_track_again(

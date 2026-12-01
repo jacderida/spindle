@@ -145,14 +145,20 @@ database rows from the backfill so they are recognised by ID.
 AccurateRip is queried from the table of contents before ripping starts, so the user is told in
 advance whether a second pass will be needed.
 
+A disc AccurateRip does not know holds no entries for it, so nothing can ever agree and
+`self-verified` is the best result its tracks can reach. That is reported as one plain line of
+fact. Only a disc AccurateRip does know, with a track that still did not match, is warned about,
+since that is where the likeliest reason is damage to this copy. An `unverified` track is reported
+either way.
+
 ## Database
 
 SQLite at `/mnt/music/sorted/spindle.db`.
 
 - `releases`: Discogs release ID, master ID, archive path, label, catalogue number, artist, title,
   origin, how it was matched, the saved review document, timestamps.
-- `discs`: release, disc number, table of contents, AccurateRip disc IDs, rip log, timestamps,
-  and how long the rip took.
+- `discs`: release, disc number, table of contents, AccurateRip disc IDs, whether AccurateRip
+  knew the disc, rip log, timestamps, and how long the rip took.
 - `tracks`: disc, track number, CRC32 per pass, how long each of the first two passes took,
   AccurateRip checksums, verification result.
 - `collection`: a cache of the owner's Discogs collection.
