@@ -1,6 +1,7 @@
 """Tag writing and `spindle tag`, on tiny FLACs in a temporary staging directory."""
 
 import sqlite3
+import zlib
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -11,7 +12,7 @@ from conftest import MakeFlac
 from mutagen.flac import FLAC, Picture
 from typer.testing import CliRunner
 
-from spindle import db, tools
+from spindle import db, tagging, tools
 from spindle.cli import app
 from spindle.config import Config
 from spindle.discogs import BASE_URL
@@ -19,10 +20,72 @@ from spindle.model import Disc, Release, Track
 from spindle.review import ReviewError
 from spindle.staging import StagingError
 from spindle.tag import tag_release
+from spindle.tagging import image_size, write_tags
 
 RELEASE = 12345
-JPEG = b"\xff\xd8\xff\xe0 not really a picture"
 COVER_URL = "https://i.discogs.com/cover.jpg"
+
+# The size of the cover on the first disc that went through the real pipeline.
+WIDTH, HEIGHT = 600, 597
+
+UNMEASURABLE = b"\xff\xd8\xff\xe0 not really a picture"
+
+
+def _segment(marker: int, payload: bytes) -> bytes:
+    return bytes([0xFF, marker]) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+
+def jpeg(
+    width: int = WIDTH,
+    height: int = HEIGHT,
+    *,
+    frame: int | None = 0xC0,
+    exif: bool = True,
+    padding: bool = False,
+) -> bytes:
+    """A JPEG shaped like the ones Discogs serves, Exif segment and all.
+
+    `frame` is the start-of-frame marker, `0xC2` for a progressive image and None for a
+    file whose frame never arrives. `padding` puts fill bytes before the frame.
+    """
+    data = b"\xff\xd8" + _segment(0xE0, b"JFIF\x00\x01\x02\x01\x00\x00\x01\x00\x01\x00\x00")
+    if exif:
+        data += _segment(0xE1, b"Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x00")
+    data += _segment(0xDB, b"\x00" + bytes(range(64)))  # A quantisation table.
+    if padding:
+        data += b"\xff\xff"
+    if frame is not None:
+        components = b"".join(bytes([number, 0x11, 0]) for number in (1, 2, 3))
+        data += _segment(
+            frame,
+            b"\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big") + b"\x03" + components,
+        )
+    data += _segment(0xC4, b"\x00" + bytes(16) + b"\x00")  # A Huffman table.
+    return data + _segment(0xDA, b"\x01\x01\x00\x00\x3f\x00") + b"\x5a\xff\xd9"
+
+
+def _chunk(kind: bytes, payload: bytes) -> bytes:
+    return (
+        len(payload).to_bytes(4, "big")
+        + kind
+        + payload
+        + zlib.crc32(kind + payload).to_bytes(4, "big")
+    )
+
+
+def png(width: int = WIDTH, height: int = HEIGHT) -> bytes:
+    """A real greyscale PNG of the given size, written without an imaging library."""
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x00\x00\x00\x00"
+    raster = (b"\x00" + b"\xff" * width) * height
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", header)
+        + _chunk(b"IDAT", zlib.compress(raster))
+        + _chunk(b"IEND", b"")
+    )
+
+
+JPEG = jpeg()
 
 
 def single() -> Release:
@@ -174,6 +237,8 @@ def test_single_disc(harness: Harness) -> None:
     }
     [picture] = FLAC(harness.root / "CD1/02 - The Waxen Pith.flac").pictures
     assert (picture.type, picture.desc, picture.mime, picture.data) == (3, "", "image/jpeg", JPEG)
+    assert (picture.width, picture.height) == (WIDTH, HEIGHT)
+    assert (picture.depth, picture.colors) == (0, 0)
     assert (harness.root / "cover.jpg").read_bytes() == JPEG
     assert harness.downloads == [COVER_URL]
 
@@ -341,3 +406,62 @@ def test_command(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     target = config.archive_dir / "Label" / "[L 1] Artist - Title (2000)"
     assert f"It will be imported to {target}" in result.output
     assert harness.files() == ["CD1/01 - Song.flac", "cover.jpg"]
+
+
+def test_a_jpegs_dimensions_are_read_from_its_header() -> None:
+    assert image_size(jpeg()) == (WIDTH, HEIGHT)
+    assert image_size(jpeg(exif=False)) == (WIDTH, HEIGHT)
+    assert image_size(jpeg(padding=True)) == (WIDTH, HEIGHT)
+    assert image_size(jpeg(1, 1)) == (1, 1)
+
+
+def test_a_progressive_jpegs_dimensions_are_read_from_its_header() -> None:
+    assert image_size(jpeg(frame=0xC2)) == (WIDTH, HEIGHT)
+
+
+def test_a_pngs_dimensions_are_read_from_its_header() -> None:
+    assert image_size(png()) == (WIDTH, HEIGHT)
+    assert image_size(png(1, 2)) == (1, 2)
+
+
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [
+        ("a truncated jpeg", jpeg()[:30]),
+        ("a jpeg cut off inside its frame", jpeg()[: jpeg().index(b"\xff\xc0") + 6]),
+        ("a jpeg whose frame never arrives", jpeg(frame=None)),
+        ("a jpeg header with no frame or scan", UNMEASURABLE),
+        ("a jpeg declaring no size", jpeg(0, 0)),
+        ("a jpeg declaring no height", jpeg(WIDTH, 0)),
+        ("a truncated png", png()[:20]),
+        ("a png declaring no size", png(0, 0)),
+        ("a byte string that is not an image", b"<html>"),
+        ("nothing at all", b""),
+    ],
+)
+def test_dimensions_that_cannot_be_determined(name: str, data: bytes) -> None:
+    assert image_size(data) is None, name
+
+
+def test_the_picture_carries_the_dimensions_and_nothing_more() -> None:
+    picture = tagging._picture(jpeg())
+    assert (picture.width, picture.height) == (WIDTH, HEIGHT)
+    # Matching the archive is the point, and its older files leave these at 0.
+    assert (picture.depth, picture.colors) == (0, 0)
+
+
+def test_the_dimensions_round_trip_through_mutagen(tmp_path: Path, make_flac: MakeFlac) -> None:
+    path = make_flac(tmp_path / "01.flac")
+    write_tags(single(), {(1, 1): path}, cover=png(640, 480))
+    [picture] = FLAC(path).pictures
+    assert (picture.mime, picture.width, picture.height) == ("image/png", 640, 480)
+    assert (picture.depth, picture.colors) == (0, 0)
+
+
+def test_a_cover_that_cannot_be_measured_is_still_written(
+    tmp_path: Path, make_flac: MakeFlac
+) -> None:
+    path = make_flac(tmp_path / "01.flac")
+    write_tags(single(), {(1, 1): path}, cover=UNMEASURABLE)
+    [picture] = FLAC(path).pictures
+    assert (picture.data, picture.width, picture.height) == (UNMEASURABLE, 0, 0)
