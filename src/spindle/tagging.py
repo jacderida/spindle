@@ -82,10 +82,82 @@ def image_type(data: bytes) -> str | None:
     return None
 
 
+def image_size(data: bytes) -> tuple[int, int] | None:
+    """The pixel width and height of a JPEG or PNG image, read from its header bytes.
+
+    None when they cannot be determined: an unrecognised format, a truncated file, a
+    JPEG whose frame never arrives, or a dimension of zero. A cover that cannot be
+    measured is still worth embedding, so callers carry on without a size.
+    """
+    match image_type(data):
+        case "image/jpeg":
+            size = _jpeg_size(data)
+        case "image/png":
+            size = _png_size(data)
+        case _:
+            return None
+    if size is None or size[0] <= 0 or size[1] <= 0:
+        return None
+    return size
+
+
+# Markers that stand alone, with no length and no payload: TEM, the restart markers,
+# and SOI and EOI themselves.
+_STANDALONE = {0x01, *range(0xD0, 0xDA)}
+
+# The start-of-frame markers, which carry the dimensions. The gaps are DHT, JPG and DAC.
+_START_OF_FRAME = set(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
+
+_START_OF_SCAN = 0xDA
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int] | None:
+    """Walk the segments after `FF D8` looking for a start of frame.
+
+    Discogs' covers carry an Exif segment before the frame, so the first segment cannot
+    be assumed to be it.
+    """
+    position = 2  # Past the SOI that `image_type` matched.
+    while position + 1 < len(data):
+        if data[position] != 0xFF:
+            return None
+        marker = data[position + 1]
+        if marker == 0xFF:  # Padding between segments.
+            position += 1
+            continue
+        position += 2
+        if marker in _STANDALONE:
+            continue
+        if marker == _START_OF_SCAN:
+            return None  # Entropy coded data from here on, and no frame was seen.
+        if position + 2 > len(data):
+            return None
+        length = int.from_bytes(data[position : position + 2], "big")
+        if length < 2:
+            return None
+        if marker in _START_OF_FRAME:
+            frame = data[position + 2 : position + length]
+            if len(frame) < 5:
+                return None
+            return int.from_bytes(frame[3:5], "big"), int.from_bytes(frame[1:3], "big")
+        position += length
+    return None
+
+
+def _png_size(data: bytes) -> tuple[int, int] | None:
+    """The width and height of the IHDR chunk, which a PNG must open with."""
+    if len(data) < 24:
+        return None
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
 def _picture(data: bytes) -> Picture:
     picture = Picture()
     picture.type = _FRONT_COVER
     picture.desc = ""
     picture.mime = image_type(data) or "image/jpeg"
     picture.data = data
+    # `depth` and `colors` are left at 0, as they are in the files the archive already holds.
+    if size := image_size(data):
+        picture.width, picture.height = size
     return picture
