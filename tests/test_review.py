@@ -277,8 +277,11 @@ def test_a_master_year_later_than_the_pressing_year_is_explained_once(session: S
     session.answers = ["a"]
     assert session.run({1: 2}).original_year == 2004
     assert session.printed.count("Note: the Discogs master gives 2018") == 1
-    assert "later than this 2004 pressing, so the pressing year is used for DATE" in session.printed
-    assert "Change original_year in the review if you know better." in session.printed
+    # Wrapped, so that no line of it breaks mid-word in a terminal.
+    assert (
+        "Note: the Discogs master gives 2018, later than this 2004 pressing, so the pressing\n"
+        "year is used for DATE. Change original_year in the review if you know better."
+    ) in session.printed
 
 
 def test_an_earlier_or_equal_master_year_is_not_explained(session: Session) -> None:
@@ -293,8 +296,10 @@ def test_a_hand_corrected_original_year_wins(session: Session) -> None:
     session.edits = [lambda text: text.replace("original_year = 2004", "original_year = 2018")]
     result = session.run({1: 2})
     assert result.original_year == 2018
-    # The note is in the file being edited too, where the correction is made.
+    # The note is in the file being edited too, where the correction is made. Every line of it
+    # is commented: a bare line would stop the document parsing, which this edit would then hit.
     assert "# Note: the Discogs master gives 2018" in session.opened[0]
+    assert "# year is used for DATE." in session.opened[0]
     # Said once: the summary printed after the edit no longer has anything to explain.
     assert session.printed.count("Note: the Discogs master gives 2018") == 1
     assert Release.from_toml(session.row().review_toml).original_year == 2018
@@ -318,6 +323,10 @@ def test_a_mismatch_shows_the_year_note_in_the_editor(session: Session) -> None:
     session.run({1: 2})
     assert "# TO FIX: Disc 1 has 2 audio tracks" in session.opened[0]
     assert "# Note: the Discogs master gives 2018" in session.opened[0]
+    # No line of the note escapes its comment, before the document starts.
+    header, _, document = session.opened[0].partition("\ndiscogs_id")
+    assert all(line.startswith("#") or not line for line in header.splitlines())
+    assert document
 
 
 def test_the_given_id_is_kept(session: Session) -> None:

@@ -151,15 +151,19 @@ def document_problems(release: Release) -> list[str]:
     return problems
 
 
-def year_note(release: Release) -> str | None:
-    """Why the master's year was not used as the original year, when it was not."""
+def year_note(release: Release) -> list[str] | None:
+    """Why the master's year was not used as the original year, when it was not.
+
+    Wrapped into lines, so that it fits a terminal without breaking mid-word, and so that a
+    caller putting it in a file can comment every line of it.
+    """
     if release.later_master_year is None:
         return None
-    return (
+    return [
         f"Note: the Discogs master gives {release.later_master_year}, later than this "
-        f"{release.year} pressing, so the pressing year is used for DATE. "
-        "Change original_year in the review if you know better."
-    )
+        f"{release.year} pressing, so the pressing",
+        "year is used for DATE. Change original_year in the review if you know better.",
+    ]
 
 
 def format_summary(release: Release, archive_dir: Path) -> str:
@@ -175,7 +179,7 @@ def format_summary(release: Release, archive_dir: Path) -> str:
         f"Directory:      {archive_dir / release_dir(release)}",
     ]
     if note := year_note(release):
-        lines += ["", note]
+        lines += ["", *note]
     for disc in release.discs:
         lines.append("")
         if len(release.discs) > 1:
@@ -206,7 +210,7 @@ def _edit(
     # goes in too: a release that went straight to the editor never had a summary printed.
     notes = "".join(f"# TO FIX: {problem}\n" for problem in problems)
     if note := year_note(release):
-        notes += f"# {note}\n"
+        notes += "".join(f"# {line}\n" for line in note)
     with tempfile.TemporaryDirectory(prefix="spindle-") as directory:
         path = Path(directory) / f"release-{release.discogs_id}.toml"
         path.write_text(f"{_HEADER}{notes}\n{release.to_toml()}", encoding="utf-8")
