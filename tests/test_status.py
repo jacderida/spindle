@@ -90,6 +90,30 @@ Releases without a Discogs ID: 2 (match them with `spindle backfill`)
     assert "  4  [none] A - T4\n  6  [none] A - T6\n" in status("--missing")
 
 
+def test_a_non_zero_unconfirmed_count_is_coloured(root: Path) -> None:
+    with closing(db.connect(root / "spindle.db")) as connection:
+        release = db.upsert_release(connection, db.ReleaseRow(discogs_id=1, path="L/one"))
+        disc = db.upsert_disc(connection, db.DiscRow(release_id=release.id, number=1))
+        db.upsert_track(connection, db.TrackRow(disc_id=disc.id, number=1, result="self-verified"))
+
+    result = CliRunner().invoke(app, ["status"], color=True)
+
+    assert result.exit_code == 0, result.output
+    assert "\x1b[33m  self-verified: 1\x1b[0m" in result.output
+    # A zero count stays plain, and `verified` is never coloured at all.
+    assert "  verified: 0\n" in result.output
+    assert "  unverified: 0\n" in result.output
+    assert "\x1b[31m" not in result.output
+
+
+def test_no_color_leaves_the_counts_plain(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    seed(root)
+    result = CliRunner().invoke(app, ["status"], color=True)
+    assert result.exit_code == 0, result.output
+    assert "\x1b" not in result.output
+
+
 def timed_discs(root: Path, *discs: tuple[float, bool]) -> None:
     """Add a release with one disc per `(seconds, two_passes)`, plus one disc with no time."""
     with closing(db.connect(root / "spindle.db")) as connection:

@@ -14,7 +14,8 @@ The project is at an early stage. These commands are implemented:
   `<staging_dir>/<discogs-id>/CD<N>/`. Each track is checked against
   [AccurateRip](http://www.accuraterip.com); a track AccurateRip does not confirm, or any track of a
   disc it does not know, is ripped a second time and the passes compared. `--no-accuraterip` skips
-  the lookup and always rips twice. `--force` replaces a completed rip.
+  the lookup and always rips twice. `--force` replaces a completed rip. It ends by naming the
+  tracks AccurateRip did not confirm, so that none of them scrolls past unnoticed.
 - `spindle encode <discogs-id>` encodes the staged WAVs to FLAC, keeping the WAVs. FLACs that are
   already up to date are left alone.
 - `spindle tag <discogs-id>` writes the tags and the cover into the staged FLACs and renames them.
@@ -31,9 +32,14 @@ The project is at an early stage. These commands are implemented:
 - `spindle add --id <discogs-id>`, `--barcode <digits>` or `--catno <text>` does all of the above
   for the CD in the drive, asking every question before it starts ripping. For a set, it ejects
   after each disc and prints the command for the next, ending with `--disc N`. After a failure,
-  `--resume` carries on from what is staged.
+  `--resume` carries on from what is staged. Once the release is imported it names the unconfirmed
+  tracks of every one of its discs, including the discs ripped by earlier runs.
 - `spindle status` summarises progress. `--missing` lists the collection CDs not yet archived.
 - `spindle db rebuild` records the releases already in the archive in the database.
+
+Unconfirmed results are the only thing spindle colours, in those blocks and in the `status`
+counts: yellow for `self-verified`, red for `unverified`. Setting `NO_COLOR` to anything non-empty
+turns it off, and the codes are left out anyway when the output is not a terminal.
 
 `backfill` and `retag` are not implemented yet. See [docs/design.md](docs/design.md).
 

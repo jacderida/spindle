@@ -15,6 +15,7 @@ from spindle.duration import format_duration
 from spindle.importer import accepted_review, import_started, is_tagged
 from spindle.review import ReviewError
 from spindle.staging import StagedDisc, StagingError, staged_discs
+from spindle.unconfirmed import style
 
 # Weakest first: a disc takes the weakest result among its tracks.
 _STRENGTH = (db.TrackResult.UNVERIFIED, db.TrackResult.SELF_VERIFIED, db.TrackResult.VERIFIED)
@@ -51,7 +52,13 @@ def _verification(connection: sqlite3.Connection, releases: list[db.ReleaseRow])
                     key=_STRENGTH.index,
                 )
                 counts[weakest] += 1
-    return ["Discs by verification:", *(f"  {r}: {counts[r]}" for r in db.TrackResult)]
+    return ["Discs by verification:", *(_count(r, counts[r]) for r in db.TrackResult)]
+
+
+def _count(result: db.TrackResult, count: int) -> str:
+    """One disc count, coloured by its result. A zero count is left unstyled."""
+    line = f"  {result}: {count}"
+    return style(line, result) if count else line
 
 
 def _rip_times(connection: sqlite3.Connection, releases: list[db.ReleaseRow]) -> list[str]:
