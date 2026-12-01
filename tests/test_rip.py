@@ -516,8 +516,72 @@ def test_cli_rip_never_ejects(drive, accuraterip, config, monkeypatch) -> None:
     result = CliRunner().invoke(app, ["rip", str(RELEASE), "--disc", "2", "--no-eject"])
 
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines()[-1].startswith("Disc 2 ripped: 3 tracks")
+    # The unknown disc leaves every track self-verified, so the summary is followed by the block.
+    assert summary_line(result.output).startswith("Disc 2 ripped: 3 tracks")
     assert {call[0] for call in drive.calls} == {"cdparanoia"}
+
+
+def summary_line(output: str) -> str:
+    (line,) = [
+        line for line in output.splitlines() if line.startswith("Disc ") and "ripped" in line
+    ]
+    return line
+
+
+def after_the_summary(output: str) -> list[str]:
+    lines = output.splitlines()
+    return lines[lines.index(summary_line(output)) + 1 :]
+
+
+def test_cli_rip_warns_last_about_an_unconfirmed_track(
+    drive, accuraterip, long_tracks, config, monkeypatch, tmp_path
+) -> None:
+    use_config(config, monkeypatch)
+    known_disc(accuraterip, tmp_path, wrong=2)  # track 2 falls back to two passes
+
+    result = CliRunner().invoke(app, ["rip", str(RELEASE)])
+
+    assert result.exit_code == 0, result.output
+    assert "2 verified, 1 self-verified" in summary_line(result.output)
+    # `rip` knows no metadata, so the track is named by its number alone.
+    assert after_the_summary(result.output) == [
+        "Not confirmed by AccurateRip:",
+        "  CD1 track 2  self-verified",
+        "A self-verified track read the same way twice, but no AccurateRip entry agrees.",
+        f"Consider cleaning the disc and re-ripping with `spindle rip {RELEASE} --disc 1 --force`.",
+    ]
+
+
+def test_cli_rip_says_nothing_when_every_track_is_verified(
+    drive, accuraterip, long_tracks, config, monkeypatch, tmp_path
+) -> None:
+    use_config(config, monkeypatch)
+    known_disc(accuraterip, tmp_path)
+
+    result = CliRunner().invoke(app, ["rip", str(RELEASE)])
+
+    assert result.exit_code == 0, result.output
+    assert "3 verified" in summary_line(result.output)
+    assert after_the_summary(result.output) == []
+
+
+@pytest.mark.parametrize(
+    ("colour", "no_color", "styled"),
+    [(True, None, True), (False, None, False), (True, "1", False)],
+)
+def test_cli_rip_colours_the_block_only_when_it_should(
+    drive, accuraterip, config, monkeypatch, colour, no_color, styled
+) -> None:
+    use_config(config, monkeypatch)
+    if no_color is not None:
+        monkeypatch.setenv("NO_COLOR", no_color)
+
+    result = CliRunner().invoke(app, ["rip", str(RELEASE)], color=colour)
+
+    assert result.exit_code == 0, result.output
+    assert "Not confirmed by AccurateRip:" in result.output
+    assert ("\x1b[33m" in result.output) is styled
+    assert ("\x1b" in result.output) is styled
 
 
 def test_eject(monkeypatch: pytest.MonkeyPatch) -> None:

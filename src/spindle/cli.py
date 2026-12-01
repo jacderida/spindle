@@ -31,6 +31,7 @@ from spindle.status import format_status
 from spindle.tag import tag_release
 from spindle.toc import TocError
 from spindle.tools import ToolError
+from spindle.unconfirmed import rip_block
 from spindle.verify import NullVerifier
 
 
@@ -230,6 +231,9 @@ def rip(
     ) as error:
         _fail(str(error))
     typer.echo(report.summary())
+    # Last of all, so that an unconfirmed track cannot scroll past unnoticed.
+    if block := rip_block(report, release_id):
+        typer.echo(block)
 
 
 @app.command()

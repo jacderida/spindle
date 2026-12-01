@@ -33,6 +33,7 @@ from spindle.rip import RipError, describe_lookup, rip_disc
 from spindle.staging import StagedDisc, StagingError, release_directory, staged_discs
 from spindle.tag import tag_release
 from spindle.toc import Toc, TocError, read_toc
+from spindle.unconfirmed import release_block, rip_block
 from spindle.verify import DiscLookup, TrackVerdict, Verifier
 
 # The answer to the collection question, kept in staging until the import, which for a set is
@@ -156,6 +157,8 @@ def _rip(context: AddContext, discogs_id: int, disc: int) -> None:
         echo=echo,
     )
     echo(report.summary())
+    if block := rip_block(report, discogs_id, reviewed):
+        echo(block)
 
 
 def _check(context: AddContext, release: Release, *, ask: bool) -> CheckResult:
@@ -276,6 +279,10 @@ def _finish(context: AddContext, discogs_id: int, *, resume: bool) -> None:
         collection_answer=_stored_answer(config, discogs_id) or False,
     )
     _eject(context)
+    # Last of all, and for every disc of the release: a set ripped one disc at a time left the
+    # earlier discs' warnings far up the scrollback.
+    if block := release_block(connection, discogs_id, release):
+        echo(block)
 
 
 def _eject(context: AddContext) -> None:
