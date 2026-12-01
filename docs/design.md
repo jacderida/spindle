@@ -133,12 +133,20 @@ is ripped.
 | Outcome | Condition | Behaviour |
 |---|---|---|
 | `present` | Same Discogs release ID, FLAC files exist | Stop unless `--force` |
-| `placeholder` | Same release ID, directory exists but holds no FLAC | Report it and proceed into that directory |
+| `placeholder` | Same release ID, directory exists but holds no FLAC | Report it, rename it to the computed name and fill it |
 | `other-pressing` | Different release ID, same Discogs master ID | Warn with the existing path and ask |
 | `absent` | None of the above | Proceed |
 
 The archive has 26 empty release directories, placeholders for CDs owned but never ripped. They get
 database rows from the backfill so they are recognised by ID.
+
+A placeholder's own name is often not what the naming rules would now produce, because an older
+tool title-cased names. The import therefore renames it to the computed name before filling it,
+moving it between label directories if the label differs and removing a label directory the move
+leaves empty. Nothing is lost, since the directory is empty. The release is filed at the computed
+path with the placeholder left behind only when the rename cannot be done: the computed target
+already exists, or the rename fails. An import that works is never lost to a tidying step, and
+nothing is asked, since `add` runs unattended after the review.
 
 ## Verification outcomes
 
