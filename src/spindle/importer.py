@@ -5,6 +5,11 @@ the archive and the database records them.
 
 `import.json` in the release's staging directory marks an import that has started. It lets an
 interrupted one be run again: FLACs already at their destination are then known to be its own.
+
+A placeholder, an empty release directory for a CD owned but never ripped, is renamed to the
+computed name and then filled, so that no orphan is left beside the release under a name the
+naming rules would no longer produce. Tidying never costs the import: if the rename cannot be
+done, the release is filed at the computed path and the placeholder is left where it is.
 """
 
 import contextlib
@@ -99,6 +104,9 @@ def import_release(
     files = _plan(release, discs, config.archive_dir, resumed=resumed)
     _refuse_to_overwrite(config, connection, discogs_id, target, files, resumed, force)
 
+    if (placeholder := _placeholder(config, connection, discogs_id, target)) is not None:
+        _rename_placeholder(placeholder, target, archive_dir=config.archive_dir, echo=echo)
+
     staging = release_directory(config, discogs_id)
     marker = staging / IMPORT_MARKER
     marker.write_text(json.dumps({"target": relative.as_posix()}) + "\n", encoding="utf-8")
@@ -117,6 +125,57 @@ def import_release(
         answer=False if yes and collection_answer is None else collection_answer,
     )
     return target
+
+
+def _placeholder(
+    config: Config, connection: sqlite3.Connection, discogs_id: int, target: Path
+) -> Path | None:
+    """The release's own empty directory, when it is somewhere other than the computed target.
+
+    It is a placeholder for a CD owned but never ripped. A directory holding a FLAC is a release
+    in its own right and is left alone, as is one already in the right place. Once a run has
+    renamed it the row still names the old path, but that path has gone, so a second run finds
+    nothing to rename.
+    """
+    row = db.get_release_by_discogs_id(connection, discogs_id)
+    if row is None or row.path is None:
+        return None
+    directory = config.archive_dir / row.path
+    if directory == target or not directory.is_dir() or holds_flac(directory):
+        return None
+    return directory
+
+
+def _rename_placeholder(
+    placeholder: Path, target: Path, *, archive_dir: Path, echo: Callable[[str], None]
+) -> None:
+    """Move the placeholder to the computed name, so that it is filled instead of orphaned.
+
+    Tidying may not cost the import: anything that goes wrong leaves the placeholder where it is
+    and says so, and the release is then filed at the computed path as before. A label directory
+    this creates is the one the import goes on to use either way.
+    """
+    if target.exists():
+        echo(f"Warning: {target} already exists, so the placeholder {placeholder} is left behind.")
+        return
+    echo(f"Renaming the placeholder {placeholder} to {target}")
+    label = target.parent
+    try:
+        if not label.is_dir():
+            label.mkdir()
+            label.chmod(DIRECTORY_MODE)  # an existing label directory is left as it is
+        placeholder.rename(target)
+    except OSError as error:
+        echo(
+            f"Warning: could not rename the placeholder {placeholder}: {error}. "
+            f"Importing to {target} and leaving it behind."
+        )
+        return
+    # The release has left its old label directory. `rmdir` refuses one that still holds anything,
+    # and the archive root itself is never a label directory.
+    if placeholder.parent != archive_dir:
+        with contextlib.suppress(OSError):
+            placeholder.parent.rmdir()
 
 
 def _marked_target(config: Config, discogs_id: int) -> str | None:

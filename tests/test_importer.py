@@ -21,6 +21,9 @@ from spindle.tag import tag_release
 RELEASE = 12345
 JPEG = b"\xff\xd8\xff\xe0 not really a picture"
 TARGET = "Label/[CAT 1] Artist - Title (2000)"
+# A placeholder as an older, title-casing tool left it: the same release, a name the naming rules
+# would no longer produce.
+OLD = "Label/[CAT 1] Artist - Title Ep   (2000)"
 
 
 def release(*track_counts: int, **changes: object) -> Release:
@@ -106,6 +109,19 @@ class Harness:
     def row(self) -> db.ReleaseRow:
         return db.get_release_by_discogs_id(self.connection, RELEASE)
 
+    def placeholder(self, path: str) -> Path:
+        """An empty release directory with the release's own row, as the backfill leaves one."""
+        directory = self.config.archive_dir / path
+        directory.mkdir(parents=True)
+        db.upsert_release(
+            self.connection,
+            db.ReleaseRow(discogs_id=RELEASE, path=path, state=db.State.PLACEHOLDER),
+        )
+        return directory
+
+    def said(self, text: str) -> bool:
+        return any(text in line for line in self.output)
+
 
 @pytest.fixture
 def harness(tmp_path: Path, make_flac: MakeFlac) -> Iterator[Harness]:
@@ -173,6 +189,122 @@ def test_an_existing_label_directory_with_a_trailing_dot(harness: Harness) -> No
     assert target.parent == label
     assert list(harness.config.archive_dir.iterdir()) == [label]
     assert mode(label) == 0o775  # left as it was
+
+
+def test_a_differently_named_placeholder_is_renamed_and_filled(harness: Harness) -> None:
+    old = harness.placeholder(OLD)
+    harness.stage()
+    assert harness.run() == harness.target
+    assert not old.exists()
+    assert harness.archived() == [
+        f"{TARGET}/01 - Song 1.flac",
+        f"{TARGET}/02 - Song 2.flac",
+        f"{TARGET}/cover.jpg",
+    ]
+    assert harness.said(f"Renaming the placeholder {old} to {harness.target}")
+    row = harness.row()
+    assert (row.path, row.state) == (TARGET, "present")
+
+
+def test_a_placeholder_with_the_computed_name_is_filled_without_a_rename(harness: Harness) -> None:
+    harness.placeholder(TARGET)
+    harness.stage()
+    assert harness.run() == harness.target
+    assert len(harness.archived()) == 3
+    assert not harness.said("Renaming")
+    assert harness.row().path == TARGET
+
+
+def test_a_placeholder_under_another_label_moves_and_its_label_goes(harness: Harness) -> None:
+    old = harness.placeholder("Old Label/[CAT 1] Artist - Title (2000)")
+    harness.stage()
+    harness.run()
+    assert not old.parent.exists()
+    assert len(harness.archived()) == 3
+    assert mode(harness.target.parent) == 0o755  # the rename created it
+    assert harness.row().path == TARGET
+
+
+def test_a_label_directory_holding_another_release_is_kept(harness: Harness) -> None:
+    old = harness.placeholder("Old Label/[CAT 1] Artist - Title (2000)")
+    other = old.parent / "[CAT 2] Other - Release (2001)"
+    other.mkdir()
+    old.parent.chmod(0o775)
+    harness.stage()
+    harness.run()
+    assert list(old.parent.iterdir()) == [other]
+    assert mode(old.parent) == 0o775  # left as it was
+    assert len(harness.archived()) == 3
+
+
+def test_an_existing_target_leaves_the_placeholder_behind(harness: Harness) -> None:
+    old = harness.placeholder(OLD)
+    harness.target.mkdir(parents=True)
+    harness.stage()
+    assert harness.run() == harness.target
+    assert list(old.iterdir()) == []
+    assert len(harness.archived()) == 3
+    assert harness.said(f"{harness.target} already exists, so the placeholder {old} is left behind")
+    assert harness.row().path == TARGET
+
+
+def test_a_directory_holding_a_flac_is_not_a_placeholder(harness: Harness) -> None:
+    old = harness.placeholder(OLD)
+    kept = harness.make_flac(old / "CD1" / "01 - Song 1.flac")
+    harness.stage()
+    with pytest.raises(ImportFailed, match="already in the archive at"):
+        harness.run()
+
+    harness.run(force=True)
+    assert kept.is_file()
+    assert not harness.said("placeholder")
+    assert len(harness.archived()) == 4
+    assert harness.row().path == TARGET
+
+
+def test_a_failed_rename_still_imports_to_the_computed_path(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = harness.placeholder(OLD)
+    harness.stage()
+    rename = Path.rename
+
+    def refuse(self: Path, target: str | Path) -> Path:
+        if self == old:
+            raise OSError("Permission denied")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", refuse)
+    assert harness.run() == harness.target
+    assert list(old.iterdir()) == []
+    assert len(harness.archived()) == 3
+    assert harness.said(f"could not rename the placeholder {old}: Permission denied")
+    assert harness.row().path == TARGET
+
+
+def test_running_again_after_an_interruption_does_not_rename_twice(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = harness.placeholder(OLD)
+    harness.stage()
+    record = importer._record
+
+    def fail(*args: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(importer, "_record", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        harness.run()
+    assert not old.exists()
+    assert harness.row().path == OLD  # the row still names the directory that has moved
+
+    monkeypatch.setattr(importer, "_record", record)
+    harness.output.clear()
+    harness.run()
+    assert not harness.said("Renaming") and not harness.said("left behind")
+    assert len(harness.archived()) == 3
+    assert not harness.staging.exists()
+    assert harness.row().path == TARGET
 
 
 def test_refuses_when_flacs_exist(harness: Harness) -> None:

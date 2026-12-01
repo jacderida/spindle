@@ -136,10 +136,7 @@ def _rip(context: AddContext, discogs_id: int, disc: int) -> None:
     reviewed = _review(context, discogs_id, {disc: len(toc.audio_tracks)}, reuse=disc > 1)
     target = config.archive_dir / release_dir(reviewed)
     if check.outcome is Outcome.PLACEHOLDER and check.paths[0] != target:
-        echo(
-            f"Warning: the placeholder is named differently. The release will go to {target}, "
-            f"leaving {check.paths[0]} empty."
-        )
+        echo(f"The placeholder is named differently: it will be renamed to {target} and filled.")
     _ask_about_collection(context, discogs_id)
 
     def keep_unverified(track: int) -> bool:

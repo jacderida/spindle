@@ -285,8 +285,11 @@ def test_other_pressing_can_be_declined(world: World, web: respx.MockRouter) -> 
     assert world.events == ["confirm: Continue anyway?"]
 
 
-def test_a_differently_named_placeholder_is_reported(world: World, web: respx.MockRouter) -> None:
-    (world.archive / "Label" / "old name").mkdir(parents=True)
+def test_a_differently_named_placeholder_is_renamed_and_filled(
+    world: World, web: respx.MockRouter
+) -> None:
+    placeholder = world.archive / "Label" / "old name"
+    placeholder.mkdir(parents=True)
     with closing(db.connect(world.database)) as connection:
         db.upsert_release(
             connection,
@@ -296,8 +299,19 @@ def test_a_differently_named_placeholder_is_reported(world: World, web: respx.Mo
     world.confirms = [False]
     result = world.add()
     assert "placeholder found, filling it" in result.output
-    assert "named differently" in result.output
-    assert len(world.archived()) == 4
+    # What is said before the rip and what the import then does agree.
+    assert "named differently: it will be renamed to" in result.output
+    assert f"Renaming the placeholder {placeholder}" in result.output
+    assert not placeholder.exists()
+    assert world.archived() == [
+        f"{TARGET}/01 - Song 1.flac",
+        f"{TARGET}/02 - Song 2.flac",
+        f"{TARGET}/03 - Song 3.flac",
+        f"{TARGET}/cover.jpg",
+    ]
+    with closing(db.connect(world.database)) as connection:
+        row = db.get_release_by_discogs_id(connection, RELEASE)
+    assert (row.path, row.state) == (TARGET, "present")
 
 
 @pytest.mark.parametrize("option", [["--barcode", "5 021603 000303"], ["--catno", "L 1"]])
