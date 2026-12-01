@@ -68,6 +68,7 @@ def search_item(data: Json) -> Json:
 class FakeDiscogs:
     def __init__(self) -> None:
         self.releases: dict[int, Json] = {}
+        self.master_years: dict[int, int] = {}
         self.searches: dict[tuple[tuple[str, str], ...], list[int]] = {}
         self.calls: list[str] = []
 
@@ -87,6 +88,11 @@ class FakeDiscogs:
         if release_id not in self.releases:
             raise DiscogsError("Discogs returned 404", 404)
         return self.releases[release_id]
+
+    def master(self, master_id: int) -> Json:
+        """Offered in case the backfill ever asks; today it has no use for a master's year."""
+        self.calls.append(f"master {master_id}")
+        return {"id": master_id, "year": self.master_years.get(master_id, 0)}
 
 
 class Harness:
@@ -354,6 +360,44 @@ def test_backfill_adds_exactly_three_tags(harness: Harness, make_flac: MakeFlac)
     assert [p.write() for p in FLAC(path).pictures] == pictures_before
     names_after = sorted(p.relative_to(harness.archive) for p in harness.archive.rglob("*"))
     assert names_after == names_before
+
+
+def test_a_later_master_year_is_never_written_as_date(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """The backfill builds its metadata through the same path, which never uses such a year."""
+    directory = "Big Label/[BL 1] An Artist - An Album (2004)"
+    path = make_flac(
+        harness.archive / directory / "01 - One.flac",
+        ARTIST="An Artist",
+        ALBUMARTIST="An Artist",
+        TITLE="One",
+        ALBUM="An Album",
+        DATE="2004",
+        GENRE="Rock",
+        DESCRIPTION="Big Label (BL 1)",
+        TRACKNUMBER="01/01",
+        DISCNUMBER="01/01",
+    )
+    data = release_json(
+        400,
+        label="Big Label",
+        catno="BL 1",
+        artist="An Artist",
+        title="An Album",
+        year=2004,
+        tracks=("One",),
+        master_id=7,
+    )
+    harness.discogs.add(data, catno="BL 1")
+    harness.discogs.master_years[7] = 2018  # a reissue edited into the master
+    harness.answers = ["c"]
+
+    harness.run()
+
+    assert harness.tags(path)["DATE"] == ["2004"]
+    assert harness.row(directory).year == 2004
+    assert "2018" not in "\n".join(harness.output)
 
 
 def test_untagged_files_take_label_and_catno_from_discogs(

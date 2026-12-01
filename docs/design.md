@@ -75,7 +75,7 @@ Vorbis comments, written with `mutagen`. The first nine fields match the existin
 | `ALBUMARTIST` | Album artist, `Various` for compilations | `Aphex Twin` |
 | `TITLE` | Track title | `Acrid Avid Jam Shred` |
 | `ALBUM` | Release title | `...I Care Because You Do` |
-| `DATE` | Original year, from the Discogs master release; falls back to the pressing year; `Unknown` if neither | `1995` |
+| `DATE` | Original year, from the Discogs master release unless that is later than the pressing year; falls back to the pressing year; `Unknown` if neither | `1995` |
 | `GENRE` | Discogs genres then styles, comma-joined, duplicates removed | `Electronic, IDM, Techno` |
 | `DESCRIPTION` | `<Label> (<CATNO>)` | `Warp Records (WARP CD 30)` |
 | `TRACKNUMBER` | `NN/TT`, total is per disc | `01/12` |
@@ -89,6 +89,12 @@ as `cover.jpg`. The cover is the Discogs primary image.
 
 Note that `DATE` and the directory year differ on reissues: Cream's Fresh Cream is `(1997)` on disk
 with `DATE=1966`.
+
+A master year later than the pressing year is not an original year: the music cannot have been
+released after the disc that carries it. Discogs masters pick such years up when a later reissue is
+edited into them, so the pressing year is used instead and the review says once why. Equal years,
+and the usual case of an earlier master year, are used as they are. The `original_year` of an
+accepted review is never second-guessed: a year corrected by hand always wins.
 
 ## Name defaults applied to Discogs data before review
 

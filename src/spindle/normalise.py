@@ -99,11 +99,30 @@ def cover_url(images: Sequence[Json]) -> str | None:
     return None
 
 
-def release_from_json(data: Json, original_year: int | None = None) -> Release:
-    """Build a `Release`. `original_year` is the master's year, if there is one."""
+def original_year(
+    master_year: int | None, pressing_year: int | None
+) -> tuple[int | None, int | None]:
+    """The original year for `DATE`, and the master year that was too late to be one.
+
+    The music cannot have been released after the disc that carries it, so a master year later
+    than the pressing year is not an original year. Discogs masters pick such values up when a
+    later reissue is edited into them. The pressing year is used instead, exactly as it is when
+    there is no master year at all, and the master year is returned so that the review can say
+    what was decided. Equal years need no explanation.
+    """
+    if master_year is None:
+        return pressing_year, None
+    if pressing_year is not None and master_year > pressing_year:
+        return pressing_year, master_year
+    return master_year, None
+
+
+def release_from_json(data: Json, master_year: int | None = None) -> Release:
+    """Build a `Release`. `master_year` is the master release's year, if there is one."""
     artist = album_artist(data.get("artists") or [])
     label, catno = first_label(data.get("labels") or [])
     year = positive(data.get("year"))
+    original, later_master_year = original_year(master_year, year)
     return Release(
         discogs_id=data["id"],
         master_id=positive(data.get("master_id")),
@@ -112,7 +131,8 @@ def release_from_json(data: Json, original_year: int | None = None) -> Release:
         album_artist=artist,
         title=text(data.get("title")),
         year=year,
-        original_year=original_year or year,
+        original_year=original,
+        later_master_year=later_master_year,
         genres=genres(data),
         discs=discs(data.get("tracklist") or [], artist),
         cover_url=cover_url(data.get("images") or []),

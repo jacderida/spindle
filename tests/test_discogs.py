@@ -146,3 +146,15 @@ def test_fetch_release_with_a_missing_master(api: respx.MockRouter, client: Disc
     api.get("/releases/1").respond(json={"id": 1, "title": "T", "year": 1997, "master_id": 9})
     api.get("/masters/9").respond(404)
     assert fetch_release(client, 1).original_year == 1997
+
+
+def test_fetch_release_ignores_a_master_year_after_the_pressing_year(
+    api: respx.MockRouter, client: DiscogsClient
+) -> None:
+    """Release 6134500, from the task 10 smoke test: a 2004 pressing whose master gives 2018."""
+    api.get("/releases/6134500").respond(
+        json={"id": 6134500, "title": "T", "year": 2004, "master_id": 1343275}
+    )
+    api.get("/masters/1343275").respond(json={"year": 2018})
+    release = fetch_release(client, 6134500)
+    assert (release.year, release.original_year, release.later_master_year) == (2004, 2004, 2018)
