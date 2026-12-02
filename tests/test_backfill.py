@@ -876,19 +876,155 @@ def test_the_year_and_the_collection_disagreeing_is_asked_about(
     )
 
 
-def test_an_unfetched_candidate_is_asked_about_even_with_one_in_the_collection(
+def add_pressings(harness: Harness, release_ids: range | tuple[int, ...]) -> None:
+    """The `WARP CD 30` shape: one catalogue number over many identical pressings."""
+    for release_id in release_ids:
+        harness.discogs.add(release_json(release_id), catno="WARP CD 30")
+
+
+def fetched_releases(harness: Harness) -> list[str]:
+    return [call for call in harness.discogs.calls if call.startswith("release")]
+
+
+def test_the_collection_decides_where_the_fetch_limit_gave_up(
     harness: Harness, make_flac: MakeFlac
 ) -> None:
-    """An unseen candidate may be as good as the fetched ones, so no tiebreak may skip it."""
+    """Ten pressings share the catalogue number and only the first five are fetched.
+
+    The owned one is not among them, so it was never ruled in or out and the owner used to be
+    asked to squint at ten pressings. Membership costs no request, so it decides, and the one
+    release it needs is the only extra fetch.
+    """
     make_warp(harness, make_flac)
-    for release_id in range(200, 206):  # one more than FETCH_LIMIT
-        harness.discogs.add(release_json(release_id), catno="WARP CD 30")
-    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=200))
+    add_pressings(harness, range(200, 210))
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=207))
+
+    report = harness.run(auto_only=True)
+
+    assert (report.auto, report.left) == (1, 0)
+    row = harness.row(WARP)
+    assert row is not None and row.discogs_id == 207
+    assert row.match_explanation == (
+        "label + catno + artist + title + year + 2/2 track titles; "
+        "in your collection decides between 10 candidates; in collection"
+    )
+    assert fetched_releases(harness) == [f"release {i}" for i in range(200, 205)] + ["release 207"]
+
+
+def test_a_dry_run_writes_nothing_when_the_collection_decides(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    files = make_warp(harness, make_flac)
+    add_pressings(harness, range(200, 210))
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=207))
+    before = [path.read_bytes() for path in files]
+
+    report = harness.run(dry_run=True)
+
+    assert (report.auto, report.remaining) == (1, 1)
+    assert harness.prompts == []
+    assert [path.read_bytes() for path in files] == before
+    assert db.list_releases(harness.connection) == []
+
+
+def test_an_owned_candidate_among_the_fetched_costs_no_extra_fetch(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    make_warp(harness, make_flac)
+    add_pressings(harness, range(200, 210))
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=202))
+
+    report = harness.run(auto_only=True)
+
+    assert (report.auto, report.left) == (1, 0)
+    row = harness.row(WARP)
+    assert row is not None and row.discogs_id == 202
+    assert "in your collection decides between 10 candidates" in row.match_explanation
+    assert fetched_releases(harness) == [f"release {i}" for i in range(200, 205)]
+
+
+def test_two_candidates_in_play_in_the_collection_are_asked_about(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """One fetched and one not: the collection singles out neither, so nothing is decided."""
+    make_warp(harness, make_flac)
+    add_pressings(harness, range(200, 210))
+    for release_id in (202, 207):
+        db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=release_id))
 
     report = harness.run(auto_only=True)
 
     assert (report.auto, report.left) == (0, 1)
-    assert any("6 candidates may match" in line for line in harness.output)
+    assert harness.row(WARP) is None
+    assert any("10 candidates may match" in line for line in harness.output)
+    assert fetched_releases(harness) == [f"release {i}" for i in range(200, 205)]
+
+
+def test_no_candidate_in_the_collection_is_still_asked_about(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """The three the owner must still look at: a catalogue number with nothing owned under it."""
+    make_warp(harness, make_flac)
+    add_pressings(harness, range(200, 210))
+
+    report = harness.run(auto_only=True)
+
+    assert (report.auto, report.left) == (0, 1)
+    assert harness.row(WARP) is None
+    assert any("10 candidates may match" in line for line in harness.output)
+    assert fetched_releases(harness) == [f"release {i}" for i in range(200, 205)]
+
+
+def test_an_owned_candidate_failing_core_once_fetched_is_asked_about(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """Membership breaks a tie; it does not lower the bar the fetched release has to clear."""
+    make_warp(harness, make_flac)
+    add_pressings(harness, range(200, 209))
+    # A third track, which only the full release tells: the directory holds two.
+    harness.discogs.add(
+        release_json(209, tracks=("Acrid Avid Jam Shred", "The Waxen Pith", "Wax The Nip")),
+        catno="WARP CD 30",
+    )
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=209))
+    harness.answers = ["s"]
+
+    report = harness.run()
+
+    assert (report.auto, report.skipped) == (0, 1)
+    assert harness.row(WARP) is None
+    assert harness.discogs.calls.count("release 209") == 1
+    assert any("10 candidates may match" in line for line in harness.output)
+
+
+def test_the_count_names_every_candidate_in_play(harness: Harness, make_flac: MakeFlac) -> None:
+    """Five fetched and matching, and two unfetched and close. A wrong label is in play for
+    neither, fetched or not.
+    """
+    make_warp(harness, make_flac)
+    add_pressings(harness, range(200, 207))
+    for release_id in (300, 301):
+        harness.discogs.add(release_json(release_id, label="Nothing Records"), catno="WARP CD 30")
+
+    report = harness.run(auto_only=True)
+
+    assert (report.auto, report.left) == (0, 1)
+    assert any("7 candidates may match" in line for line in harness.output)
+
+
+def test_nothing_extra_is_fetched_when_one_candidate_passes(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    make_warp(harness, make_flac)
+    harness.discogs.add(release_json(100), catno="WARP CD 30")
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=100))
+
+    report = harness.run(auto_only=True)
+
+    assert report.auto == 1
+    assert harness.discogs.calls == ["search [('catno', 'WARP CD 30')]", "release 100"]
+    row = harness.row(WARP)
+    assert row is not None and "sole CD candidate" in row.match_explanation
 
 
 def test_batch_rows_can_be_dropped_and_origins_changed(
