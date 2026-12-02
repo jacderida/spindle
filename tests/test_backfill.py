@@ -712,6 +712,73 @@ def test_a_cd_candidates_year_is_still_the_pressing_year(
     assert not any(call.startswith("master") for call in harness.discogs.calls)
 
 
+def test_an_unknown_year_does_not_decide_a_format_split(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """The dominant shape in the archive: a vinyl with a year, a digital edition with none.
+
+    `-year` here means Discogs does not say, not that the edition is wrong, and the edition is
+    what decides the origin. The owner is asked rather than told these files came off vinyl.
+    """
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        acid_json(104854, formats=("Vinyl",), year=1994, master_id=1000),
+        acid_json(3080131, formats=("File",), year=0, master_id=0),
+    )
+    harness.discogs.master_years[1000] = 1994
+
+    report = harness.run(auto_only=True)
+
+    assert (report.auto, report.left) == (0, 1)
+    assert harness.row(ACID) is None
+    assert any("candidates differ in format: File, Vinyl" in line for line in harness.output)
+
+
+def test_the_collection_decides_a_format_split_no_year_can(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """The same shape, but the digital edition is owned, so the collection settles it."""
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        acid_json(104854, formats=("Vinyl",), year=1994, master_id=1000),
+        acid_json(3080131, formats=("File",), year=0, master_id=0),
+    )
+    harness.discogs.master_years[1000] = 1994
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=3080131))
+
+    report = harness.run(auto_only=True)
+
+    assert report.auto == 1
+    row = harness.row(ACID)
+    assert row is not None
+    assert (row.discogs_id, row.origin) == (3080131, db.Origin.DIGITAL)
+    assert "in your collection decides between 2 candidates" in row.match_explanation
+
+
+def test_the_question_shows_the_year_that_was_compared(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        acid_json(104854, formats=("Vinyl",), year=1994, master_id=1000),
+        acid_json(2564095, formats=("File",), year=2015, master_id=1000),
+    )
+    harness.discogs.master_years[1000] = 1994
+    harness.answers = ["s"]
+
+    report = harness.run()
+
+    assert report.skipped == 1
+    shown = "\n".join(harness.output)
+    # Both years, so that `+year` beside a year that is not the directory's reads as it should.
+    assert "1994 (2015)" in shown
+    note = next(line for line in shown.splitlines() if "the master's year" in line)
+    assert len(note) <= 84  # prose spindle prints fits a terminal; see `review.year_note`
+
+
 def test_no_master_is_fetched_when_one_candidate_passes(
     harness: Harness, make_flac: MakeFlac
 ) -> None:

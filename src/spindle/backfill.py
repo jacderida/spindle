@@ -8,7 +8,9 @@ names or their directories changes.
 Where more than one candidate matches, two tiebreaks are tried in turn: the year, which for a
 digital candidate is its master's year rather than the date its files were published, and then
 membership of the owner's cached collection. Each speaks only when it singles out one candidate,
-and when the two point at different candidates the owner is asked.
+and when the two point at different candidates the owner is asked. Where the candidates differ in
+format the year decides only if every one of them has a year to compare, since the edition chosen
+there is what decides the origin.
 
 A release whose database row has a Discogs ID is skipped, so the command can be interrupted and
 run again. The files are written before the row, so an interruption between the two leaves the ID
@@ -622,6 +624,12 @@ def _automatic(
     owned = [c for c in matching if db.get_collection_item(connection, c.discogs_id) is not None]
     year_choice = by_year[0] if len(by_year) == 1 else None
     owned_choice = owned[0] if len(owned) == 1 else None
+    if year_choice is not None and len(families) > 1 and not _years_known(matching):
+        # Across a format split `-year` has to mean the wrong year, not one Discogs does not
+        # give: the edition picked here is what decides the origin, and a digital release is
+        # often published with no year at all. Within one family the year is still enough, since
+        # a wrong pick there is the wrong pressing of the right record.
+        year_choice = None
     if year_choice is not None and owned_choice is not None and year_choice is not owned_choice:
         # Agreement is evidence; disagreement is not.
         return _Undecided(f"the year and your collection disagree between {counted}")
@@ -632,6 +640,11 @@ def _automatic(
     if len(families) > 1:
         return _Undecided(f"candidates differ in format: {', '.join(sorted(families))}")
     return _Undecided(f"{counted} match")
+
+
+def _years_known(candidates: Iterable[Candidate]) -> bool:
+    """Whether every candidate has a year to be compared, so that `-year` means a year differing."""
+    return all(compared_year(candidate) is not None for candidate in candidates)
 
 
 def _counted(count: int, families: set[str]) -> str:
@@ -745,7 +758,7 @@ def _describe_candidates(
                     "*" if owned else "",
                     str(candidate.discogs_id),
                     format_family(candidate.formats),
-                    str(candidate.year or ""),
+                    _year_cell(candidate),
                     candidate.country,
                     "?" if count is None else str(count),
                     f"{candidate.artist} - {candidate.title}",
@@ -754,7 +767,21 @@ def _describe_candidates(
             )
         )
     table = _table(rows)
-    return table + "\n  * in your Discogs collection; ? not fetched"
+    notes = ["  * in your Discogs collection; ? not fetched"]
+    if any("(" in row[4] for row in rows[1:]):
+        # Otherwise a `+year` beside a year that is not the directory's reads as a mistake.
+        notes.append("  Year 1994 (2015): the master's year was compared, not this pressing's.")
+    return "\n".join([table, *notes])
+
+
+def _year_cell(candidate: Candidate) -> str:
+    """The year that was compared, with this pressing's year after it where the two differ."""
+    compared = compared_year(candidate)
+    if compared is None:
+        return str(candidate.year or "")
+    if candidate.year is not None and candidate.year != compared:
+        return f"{compared} ({candidate.year})"
+    return str(compared)
 
 
 # Reviewing and writing a batch
