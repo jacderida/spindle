@@ -5,6 +5,13 @@ matched automatically or put to the user. Decisions are collected in batches and
 before anything is written. Only three tags are added to the files; nothing else about them, their
 names or their directories changes.
 
+Where more than one candidate matches, two tiebreaks are tried in turn: the year, which for a
+digital candidate is its master's year rather than the date its files were published, and then
+membership of the owner's cached collection. Each speaks only when it singles out one candidate,
+and when the two point at different candidates the owner is asked. Where the candidates differ in
+format the year decides only if every one of them has a year to compare, since the edition chosen
+there is what decides the origin.
+
 A release whose database row has a Discogs ID is skipped, so the command can be interrupted and
 run again. The files are written before the row, so an interruption between the two leaves the ID
 in the tags, where the next run finds it.
@@ -60,6 +67,8 @@ class Lookup(Protocol):
     def search(self, *, max_pages: int | None = None, **params: str) -> list[Json]: ...
 
     def release(self, release_id: int) -> Json: ...
+
+    def master(self, master_id: int) -> Json: ...
 
 
 class BackfillError(Exception):
@@ -209,6 +218,14 @@ class _Undecided:
     reason: str
 
 
+@dataclass(frozen=True)
+class _Chosen:
+    """A candidate matched automatically, and the tiebreak that chose it."""
+
+    candidate: Candidate
+    reason: str
+
+
 def backfill(
     connection: sqlite3.Connection,
     archive_dir: Path,
@@ -240,6 +257,8 @@ def backfill(
     pending: list[Decision] = []
     processed = 0
     ask_user = None if dry_run or auto_only else ask
+    # Master years, kept for the whole run: the editions of one record share a master.
+    masters: dict[int, int | None] = {}
     try:
         for scanned in releases:
             existing = db.get_release_by_path(connection, scanned.relative_path)
@@ -251,7 +270,7 @@ def backfill(
 
             local = _local(scanned, existing)
             echo(f"[{processed}] {local.path}")
-            outcome = _decide(local, client, connection, ask_user, echo)
+            outcome = _decide(local, client, connection, ask_user, echo, masters)
             if isinstance(outcome, _Undecided):
                 echo(f"  left for later: {outcome.reason}")
                 report.left += 1
@@ -385,8 +404,8 @@ def _from_search(item: Json) -> Candidate:
     )
 
 
-def _from_release(data: Json) -> Candidate:
-    release = release_from_json(data)
+def _from_release(data: Json, master_year: int | None = None) -> Candidate:
+    release = release_from_json(data, master_year)
     labels = data.get("labels") or []
     artists = data.get("artists") or []
     # The archive may use the main name where Discogs credits a variation, or the other way.
@@ -410,6 +429,22 @@ def _same(a: str, b: str) -> bool:
     return "".join(a.split()).casefold() == "".join(b.split()).casefold()
 
 
+def compared_year(candidate: Candidate) -> int | None:
+    """The candidate year the directory's year is compared against.
+
+    The directory carries the year of its pressing, so for a CD or a vinyl that pressing's year
+    is the year to compare. A digital reissue is different: its pressing year is only the date
+    the files were published, while the directory was named from the original year, the same year
+    `DATE` carries. A `File` candidate is therefore compared against its master's year where one
+    is known, which `release_from_json` has already refused to take from a master later than the
+    pressing, and against its pressing year otherwise.
+    """
+    release = candidate.release
+    if release is not None and format_family(candidate.formats) == FILE_FORMAT:
+        return release.original_year or release.year
+    return candidate.year
+
+
 def compare(local: Local, candidate: Candidate) -> Comparison:
     row = local.row
     local_artist = natural_order(row.album_artist)
@@ -428,7 +463,7 @@ def compare(local: Local, candidate: Candidate) -> Comparison:
         ),
         artist=any(_same(local_artist, name) for name in candidate.artists),
         title=_same(row.title, candidate.title),
-        year=row.year is not None and row.year == candidate.year,
+        year=row.year is not None and row.year == compared_year(candidate),
         tracks=tracks,
         titles=titles,
     )
@@ -474,30 +509,97 @@ def _decide(
     connection: sqlite3.Connection,
     ask: Ask | None,
     echo: Echo,
+    masters: dict[int, int | None],
 ) -> Decision | _Undecided | None:
     """A decision, `_Undecided` when it needs a question that cannot be asked, or None to skip."""
     try:
         candidates = _search(local, client)
         ranked = sorted(candidates, key=lambda c: -_score(compare(local, c)))
+        data: dict[int, Json] = {}
         for index, candidate in enumerate(ranked[:FETCH_LIMIT]):
-            ranked[index] = _from_release(client.release(candidate.discogs_id))
+            data[candidate.discogs_id] = client.release(candidate.discogs_id)
+            ranked[index] = _from_release(data[candidate.discogs_id])
+        comparisons = {c.discogs_id: compare(local, c) for c in ranked}
+        if _add_master_years(local, ranked, comparisons, data, client, masters):
+            comparisons = {c.discogs_id: compare(local, c) for c in ranked}
     except DiscogsError as error:
         return _Undecided(f"Discogs: {error}")
 
-    comparisons = {c.discogs_id: compare(local, c) for c in ranked}
-    automatic = _automatic(local, ranked, comparisons)
-    if isinstance(automatic, Candidate):
-        reason = _auto_reason(local, ranked, comparisons, automatic)
-        comparison = comparisons[automatic.discogs_id]
-        return _decision(connection, local, automatic, comparison, db.MatchMethod.AUTO, reason)
+    automatic = _automatic(local, ranked, comparisons, connection)
+    if isinstance(automatic, _Chosen):
+        comparison = comparisons[automatic.candidate.discogs_id]
+        return _decision(
+            connection,
+            local,
+            automatic.candidate,
+            comparison,
+            db.MatchMethod.AUTO,
+            automatic.reason,
+        )
     if ask is None:
         return _Undecided(automatic.reason)
     return _ask_user(local, ranked, comparisons, client, connection, ask, echo, automatic.reason)
 
 
+def _add_master_years(
+    local: Local,
+    ranked: list[Candidate],
+    comparisons: dict[int, Comparison],
+    data: dict[int, Json],
+    client: Lookup,
+    masters: dict[int, int | None],
+) -> bool:
+    """Rebuild the `File` candidates that pass `core` with their master's year.
+
+    Only then can a digital reissue's year be compared against the directory's; see
+    `compared_year`. Says whether any candidate changed, and so whether the comparisons have to
+    be made again.
+
+    A master costs a request, so one is fetched only where it could change a decision: while a
+    single candidate passes `core` there is nothing to separate, and the years are cached for the
+    run, so the several editions of one record cost one fetch between them.
+    """
+    matching = [
+        c for c in ranked if c.fetched and comparisons[c.discogs_id].core(local.placeholder)
+    ]
+    if len(matching) < 2:
+        return False
+    wanted = {c.discogs_id for c in matching}
+    changed = False
+    for index, candidate in enumerate(ranked):
+        master_id = candidate.master_id
+        if candidate.discogs_id not in wanted or master_id is None:
+            continue
+        if format_family(candidate.formats) != FILE_FORMAT:
+            continue
+        year = _master_year(client, master_id, masters)
+        if year is None:
+            continue
+        ranked[index] = _from_release(data[candidate.discogs_id], year)
+        changed = True
+    return changed
+
+
+def _master_year(client: Lookup, master_id: int, masters: dict[int, int | None]) -> int | None:
+    """The master's year, remembered for the run, as `release.fetch_release` fetches it."""
+    if master_id not in masters:
+        year = None
+        try:
+            year = positive(client.master(master_id).get("year"))
+        except DiscogsError as error:
+            # A missing master leaves the pressing year; other failures must not pass silently.
+            if error.status != 404:
+                raise
+        masters[master_id] = year
+    return masters[master_id]
+
+
 def _automatic(
-    local: Local, ranked: list[Candidate], comparisons: dict[int, Comparison]
-) -> Candidate | _Undecided:
+    local: Local,
+    ranked: list[Candidate],
+    comparisons: dict[int, Comparison],
+    connection: sqlite3.Connection,
+) -> _Chosen | _Undecided:
     if not ranked:
         return _Undecided("no candidates")
     placeholder = local.placeholder
@@ -511,29 +613,44 @@ def _automatic(
     if unfetched:
         return _Undecided(f"{len(matching) + len(unfetched)} candidates may match")
     if len(matching) == 1:
-        return matching[0]
+        return _Chosen(matching[0], f"sole {format_family(matching[0].formats)} candidate")
+
+    # The tiebreaks, in order: the year, then the collection. Each speaks only when it singles
+    # out one candidate, and a format split is theirs to resolve: picking the right edition is
+    # what decides the origin.
     families = {format_family(c.formats) for c in matching}
+    counted = _counted(len(matching), families)
+    by_year = [c for c in matching if comparisons[c.discogs_id].year]
+    owned = [c for c in matching if db.get_collection_item(connection, c.discogs_id) is not None]
+    year_choice = by_year[0] if len(by_year) == 1 else None
+    owned_choice = owned[0] if len(owned) == 1 else None
+    if year_choice is not None and len(families) > 1 and not _years_known(matching):
+        # Across a format split `-year` has to mean the wrong year, not one Discogs does not
+        # give: the edition picked here is what decides the origin, and a digital release is
+        # often published with no year at all. Within one family the year is still enough, since
+        # a wrong pick there is the wrong pressing of the right record.
+        year_choice = None
+    if year_choice is not None and owned_choice is not None and year_choice is not owned_choice:
+        # Agreement is evidence; disagreement is not.
+        return _Undecided(f"the year and your collection disagree between {counted}")
+    if year_choice is not None:
+        return _Chosen(year_choice, f"year decides between {counted}")
+    if owned_choice is not None:
+        return _Chosen(owned_choice, f"in your collection decides between {counted}")
     if len(families) > 1:
         return _Undecided(f"candidates differ in format: {', '.join(sorted(families))}")
-    by_year = [c for c in matching if comparisons[c.discogs_id].year]
-    if len(by_year) == 1:
-        return by_year[0]
-    return _Undecided(f"{len(matching)} {families.pop()} candidates match")
+    return _Undecided(f"{counted} match")
 
 
-def _auto_reason(
-    local: Local,
-    ranked: list[Candidate],
-    comparisons: dict[int, Comparison],
-    chosen: Candidate,
-) -> str:
-    family = format_family(chosen.formats)
-    matching = [
-        c for c in ranked if c.fetched and comparisons[c.discogs_id].core(local.placeholder)
-    ]
-    if len(matching) == 1:
-        return f"sole {family} candidate"
-    return f"year decides between {len(matching)} {family} candidates"
+def _years_known(candidates: Iterable[Candidate]) -> bool:
+    """Whether every candidate has a year to be compared, so that `-year` means a year differing."""
+    return all(compared_year(candidate) is not None for candidate in candidates)
+
+
+def _counted(count: int, families: set[str]) -> str:
+    """`2 CD candidates`, or `2 candidates` where the formats differ and no one family fits."""
+    family = f"{next(iter(families))} " if len(families) == 1 else ""
+    return f"{count} {family}candidates"
 
 
 def _decision(
@@ -641,7 +758,7 @@ def _describe_candidates(
                     "*" if owned else "",
                     str(candidate.discogs_id),
                     format_family(candidate.formats),
-                    str(candidate.year or ""),
+                    _year_cell(candidate),
                     candidate.country,
                     "?" if count is None else str(count),
                     f"{candidate.artist} - {candidate.title}",
@@ -650,7 +767,21 @@ def _describe_candidates(
             )
         )
     table = _table(rows)
-    return table + "\n  * in your Discogs collection; ? not fetched"
+    notes = ["  * in your Discogs collection; ? not fetched"]
+    if any("(" in row[4] for row in rows[1:]):
+        # Otherwise a `+year` beside a year that is not the directory's reads as a mistake.
+        notes.append("  Year 1994 (2015): the master's year was compared, not this pressing's.")
+    return "\n".join([table, *notes])
+
+
+def _year_cell(candidate: Candidate) -> str:
+    """The year that was compared, with this pressing's year after it where the two differ."""
+    compared = compared_year(candidate)
+    if compared is None:
+        return str(candidate.year or "")
+    if candidate.year is not None and candidate.year != compared:
+        return f"{compared} ({candidate.year})"
+    return str(compared)
 
 
 # Reviewing and writing a batch

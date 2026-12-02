@@ -20,6 +20,9 @@ WARP = "Warp Records/[WARP CD 30] Aphex Twin - ...I Care Because You Do (1995)"
 NONE = "Not On Label/[none] Some Artist - Home Tape (Unknown)"
 PLACEHOLDER = "Submerge/[SVE-8] Drexciya - The Quest (1997)"
 SPACED = "Warp Records/[WARPCD  79] Boards Of Canada - Music Has The Right To Children (1998)"
+# A record whose digital reissue was pressed long after the original the directory is named from.
+ACID = "Acid Planet/[ACID PLANET 1] Unit Moebius - Acid Planet 1 (1994)"
+ACID_TRACKS = ("Acid Planet", "Dreckige Hure", "Rampenfest")
 
 Json = dict[str, Any]
 
@@ -90,9 +93,11 @@ class FakeDiscogs:
         return self.releases[release_id]
 
     def master(self, master_id: int) -> Json:
-        """Offered in case the backfill ever asks; today it has no use for a master's year."""
+        """A master's year. One that was never given has gone from Discogs, as 404s do happen."""
         self.calls.append(f"master {master_id}")
-        return {"id": master_id, "year": self.master_years.get(master_id, 0)}
+        if master_id not in self.master_years:
+            raise DiscogsError("Discogs returned 404", 404)
+        return {"id": master_id, "year": self.master_years[master_id]}
 
 
 class Harness:
@@ -159,6 +164,48 @@ def make_warp(harness: Harness, make_flac: MakeFlac) -> list[Path]:
         )
         for n, title in enumerate(("Acrid Avid Jam Shred", "The Waxen Pith"), 1)
     ]
+
+
+def make_acid_planet(harness: Harness, make_flac: MakeFlac) -> list[Path]:
+    """The `(1994)` directory of a record whose only digital edition was published in 2015."""
+    common = {
+        "ARTIST": "Unit Moebius",
+        "ALBUMARTIST": "Unit Moebius",
+        "ALBUM": "Acid Planet 1",
+        "DATE": "1994",
+        "GENRE": "Electronic",
+        "DESCRIPTION": "Acid Planet (ACID PLANET 1)",
+    }
+    return [
+        make_flac(
+            harness.archive / ACID / f"{n:02} - {title}.flac",
+            TITLE=title,
+            TRACKNUMBER=f"{n:02}/03",
+            DISCNUMBER="01/01",
+            **common,
+        )
+        for n, title in enumerate(ACID_TRACKS, 1)
+    ]
+
+
+def acid_json(release_id: int, *, formats: tuple[str, ...], year: int, master_id: int) -> Json:
+    """An edition of Acid Planet 1. A `master_id` of 0 means Discogs has it in no master."""
+    return release_json(
+        release_id,
+        formats=formats,
+        label="Acid Planet",
+        catno="ACID PLANET 1",
+        artist="Unit Moebius",
+        title="Acid Planet 1",
+        year=year,
+        tracks=ACID_TRACKS,
+        master_id=master_id,
+    )
+
+
+def add_acid(harness: Harness, *releases: Json) -> None:
+    for data in releases:
+        harness.discogs.add(data, catno="ACID PLANET 1")
 
 
 def test_unique_match_is_automatic(harness: Harness, make_flac: MakeFlac) -> None:
@@ -512,6 +559,336 @@ def test_several_cd_pressings_are_decided_by_year(harness: Harness, make_flac: M
     row = harness.row(WARP)
     assert row is not None and row.discogs_id == 103
     assert "year decides between 2 CD candidates" in row.match_explanation
+
+
+def test_a_file_candidates_year_is_compared_against_its_master(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        # The reissue bought as files: published in 2015, from the 1994 master.
+        acid_json(2564095, formats=("File",), year=2015, master_id=1000),
+        # Another digital edition, with neither a year of its own nor a master.
+        acid_json(3080131, formats=("File",), year=0, master_id=0),
+    )
+    harness.discogs.master_years[1000] = 1994
+
+    report = harness.run(auto_only=True)
+
+    assert report.auto == 1
+    row = harness.row(ACID)
+    assert row is not None
+    assert (row.discogs_id, row.origin) == (2564095, db.Origin.DIGITAL)
+    # The pressing year differing from the directory's does not stop the year matching.
+    assert row.match_explanation.startswith(
+        "label + catno + artist + title + year + 3/3 track titles; "
+        "year decides between 2 File candidates"
+    )
+
+
+def test_the_year_separates_a_digital_reissue_from_another_pressing(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """The year may resolve a format split: which edition is right is what decides the origin."""
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        acid_json(104855, formats=("Vinyl",), year=1996, master_id=1000),
+        acid_json(2564095, formats=("File",), year=2015, master_id=1000),
+    )
+    harness.discogs.master_years[1000] = 1994
+
+    report = harness.run(auto_only=True)
+
+    assert report.auto == 1
+    row = harness.row(ACID)
+    assert row is not None
+    assert (row.discogs_id, row.origin) == (2564095, db.Origin.DIGITAL)
+    assert "year decides between 2 candidates" in row.match_explanation
+
+
+def test_the_unit_moebius_shape_is_decided_by_the_collection(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """One vinyl carrying the original year, and three digital editions; one of them is owned.
+
+    The vinyl's own year is the directory's as well, so the year singles nothing out here and the
+    collection is what settles it.
+    """
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        acid_json(104854, formats=("Vinyl",), year=1994, master_id=1000),
+        acid_json(3080131, formats=("File",), year=0, master_id=0),
+        acid_json(2564095, formats=("File",), year=2015, master_id=1000),
+        acid_json(3080128, formats=("File",), year=0, master_id=0),
+    )
+    harness.discogs.master_years[1000] = 1994
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=2564095))
+
+    report = harness.run(auto_only=True)
+
+    assert report.auto == 1
+    row = harness.row(ACID)
+    assert row is not None
+    assert (row.discogs_id, row.origin) == (2564095, db.Origin.DIGITAL)
+    assert "in your collection decides between 4 candidates" in row.match_explanation
+
+
+def test_a_master_year_later_than_the_pressing_is_not_an_original_year(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """Task 17's rule holds on this path too: such a candidate does not become `+year`."""
+    directory = "Big Label/[BL 2] An Artist - A Reissue (2018)"
+    make_flac(
+        harness.archive / directory / "01 - One.flac",
+        ARTIST="An Artist",
+        ALBUMARTIST="An Artist",
+        TITLE="One",
+        ALBUM="A Reissue",
+        DATE="2018",
+        GENRE="Rock",
+        DESCRIPTION="Big Label (BL 2)",
+        TRACKNUMBER="01/01",
+        DISCNUMBER="01/01",
+    )
+    common = {
+        "formats": ("File",),
+        "label": "Big Label",
+        "catno": "BL 2",
+        "artist": "An Artist",
+        "title": "A Reissue",
+        "tracks": ("One",),
+    }
+    harness.discogs.add(release_json(600, year=2004, master_id=7, **common), catno="BL 2")
+    harness.discogs.add(release_json(601, year=2001, master_id=0, **common), catno="BL 2")
+    harness.discogs.master_years[7] = 2018  # a later reissue edited into the master
+
+    report = harness.run(auto_only=True)
+
+    assert "master 7" in harness.discogs.calls
+    assert (report.auto, report.left) == (0, 1)
+    assert harness.row(directory) is None
+    assert any("2 File candidates match" in line for line in harness.output)
+
+
+def test_a_cd_candidates_year_is_still_the_pressing_year(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """Cream's Fresh Cream stays `(1997)` with `DATE=1966`, so the repress must win."""
+    directory = "Polydor/[531 810-2] Cream - Fresh Cream (1997)"
+    make_flac(
+        harness.archive / directory / "01 - I Feel Free.flac",
+        ARTIST="Cream",
+        ALBUMARTIST="Cream",
+        TITLE="I Feel Free",
+        ALBUM="Fresh Cream",
+        DATE="1966",
+        GENRE="Rock",
+        DESCRIPTION="Polydor (531 810-2)",
+        TRACKNUMBER="01/01",
+        DISCNUMBER="01/01",
+    )
+    common = {
+        "label": "Polydor",
+        "catno": "531 810-2",
+        "artist": "Cream",
+        "title": "Fresh Cream",
+        "tracks": ("I Feel Free",),
+        "master_id": 9,
+    }
+    harness.discogs.add(release_json(700, year=1997, **common), catno="531 810-2")
+    harness.discogs.add(release_json(701, year=1966, **common), catno="531 810-2")
+    harness.discogs.master_years[9] = 1966
+
+    report = harness.run(auto_only=True)
+
+    assert report.auto == 1
+    row = harness.row(directory)
+    assert row is not None and row.discogs_id == 700
+    assert "year decides between 2 CD candidates" in row.match_explanation
+    # A CD's year needs no master, so none is asked for.
+    assert not any(call.startswith("master") for call in harness.discogs.calls)
+
+
+def test_an_unknown_year_does_not_decide_a_format_split(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """The dominant shape in the archive: a vinyl with a year, a digital edition with none.
+
+    `-year` here means Discogs does not say, not that the edition is wrong, and the edition is
+    what decides the origin. The owner is asked rather than told these files came off vinyl.
+    """
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        acid_json(104854, formats=("Vinyl",), year=1994, master_id=1000),
+        acid_json(3080131, formats=("File",), year=0, master_id=0),
+    )
+    harness.discogs.master_years[1000] = 1994
+
+    report = harness.run(auto_only=True)
+
+    assert (report.auto, report.left) == (0, 1)
+    assert harness.row(ACID) is None
+    assert any("candidates differ in format: File, Vinyl" in line for line in harness.output)
+
+
+def test_the_collection_decides_a_format_split_no_year_can(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """The same shape, but the digital edition is owned, so the collection settles it."""
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        acid_json(104854, formats=("Vinyl",), year=1994, master_id=1000),
+        acid_json(3080131, formats=("File",), year=0, master_id=0),
+    )
+    harness.discogs.master_years[1000] = 1994
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=3080131))
+
+    report = harness.run(auto_only=True)
+
+    assert report.auto == 1
+    row = harness.row(ACID)
+    assert row is not None
+    assert (row.discogs_id, row.origin) == (3080131, db.Origin.DIGITAL)
+    assert "in your collection decides between 2 candidates" in row.match_explanation
+
+
+def test_the_question_shows_the_year_that_was_compared(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        acid_json(104854, formats=("Vinyl",), year=1994, master_id=1000),
+        acid_json(2564095, formats=("File",), year=2015, master_id=1000),
+    )
+    harness.discogs.master_years[1000] = 1994
+    harness.answers = ["s"]
+
+    report = harness.run()
+
+    assert report.skipped == 1
+    shown = "\n".join(harness.output)
+    # Both years, so that `+year` beside a year that is not the directory's reads as it should.
+    assert "1994 (2015)" in shown
+    note = next(line for line in shown.splitlines() if "the master's year" in line)
+    assert len(note) <= 84  # prose spindle prints fits a terminal; see `review.year_note`
+
+
+def test_no_master_is_fetched_when_one_candidate_passes(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    make_acid_planet(harness, make_flac)
+    add_acid(harness, acid_json(2564095, formats=("File",), year=2015, master_id=1000))
+    harness.discogs.master_years[1000] = 1994
+
+    report = harness.run(auto_only=True)
+
+    assert not any(call.startswith("master") for call in harness.discogs.calls)
+    assert report.auto == 1
+    row = harness.row(ACID)
+    assert row is not None and row.discogs_id == 2564095
+    assert "sole File candidate" in row.match_explanation
+
+
+def test_editions_sharing_a_master_cost_one_fetch(harness: Harness, make_flac: MakeFlac) -> None:
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        acid_json(2564095, formats=("File",), year=2015, master_id=1000),
+        acid_json(2564096, formats=("File",), year=2016, master_id=1000),
+    )
+    harness.discogs.master_years[1000] = 1994
+
+    report = harness.run(auto_only=True)
+
+    assert harness.discogs.calls.count("master 1000") == 1
+    # Both now carry the master's year, so the year separates nothing and nothing is matched.
+    assert (report.auto, report.left) == (0, 1)
+
+
+def test_a_missing_master_leaves_the_pressing_year(harness: Harness, make_flac: MakeFlac) -> None:
+    make_acid_planet(harness, make_flac)
+    add_acid(
+        harness,
+        # The master has gone from Discogs; this edition keeps its own year, which fits.
+        acid_json(2564095, formats=("File",), year=1994, master_id=1000),
+        acid_json(3080131, formats=("File",), year=2015, master_id=0),
+    )
+
+    report = harness.run(auto_only=True)
+
+    assert harness.discogs.calls.count("master 1000") == 1
+    assert report.auto == 1
+    row = harness.row(ACID)
+    assert row is not None and row.discogs_id == 2564095
+    assert "year decides between 2 File candidates" in row.match_explanation
+
+
+def test_the_collection_breaks_a_tie_the_year_cannot(harness: Harness, make_flac: MakeFlac) -> None:
+    make_warp(harness, make_flac)
+    harness.discogs.add(release_json(100), catno="WARP CD 30")
+    harness.discogs.add(release_json(104), catno="WARP CD 30")  # the same year and tracklist
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=104))
+
+    report = harness.run(auto_only=True)
+
+    assert report.auto == 1
+    row = harness.row(WARP)
+    assert row is not None and row.discogs_id == 104
+    assert "in your collection decides between 2 CD candidates" in row.match_explanation
+
+
+def test_two_candidates_in_the_collection_are_asked_about(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    make_warp(harness, make_flac)
+    harness.discogs.add(release_json(100), catno="WARP CD 30")
+    harness.discogs.add(release_json(104), catno="WARP CD 30")
+    for release_id in (100, 104):
+        db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=release_id))
+
+    report = harness.run(auto_only=True)
+
+    assert (report.auto, report.left) == (0, 1)
+    assert any("2 CD candidates match" in line for line in harness.output)
+
+
+def test_the_year_and_the_collection_disagreeing_is_asked_about(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    make_warp(harness, make_flac)
+    harness.discogs.add(release_json(100), catno="WARP CD 30")  # the directory's year
+    harness.discogs.add(release_json(104, year=2001), catno="WARP CD 30")
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=104))
+
+    report = harness.run(auto_only=True)
+
+    assert (report.auto, report.left) == (0, 1)
+    assert harness.row(WARP) is None
+    assert any(
+        "the year and your collection disagree between 2 CD candidates" in line
+        for line in harness.output
+    )
+
+
+def test_an_unfetched_candidate_is_asked_about_even_with_one_in_the_collection(
+    harness: Harness, make_flac: MakeFlac
+) -> None:
+    """An unseen candidate may be as good as the fetched ones, so no tiebreak may skip it."""
+    make_warp(harness, make_flac)
+    for release_id in range(200, 206):  # one more than FETCH_LIMIT
+        harness.discogs.add(release_json(release_id), catno="WARP CD 30")
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=200))
+
+    report = harness.run(auto_only=True)
+
+    assert (report.auto, report.left) == (0, 1)
+    assert any("6 candidates may match" in line for line in harness.output)
 
 
 def test_batch_rows_can_be_dropped_and_origins_changed(
