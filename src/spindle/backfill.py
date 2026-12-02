@@ -12,6 +12,12 @@ and when the two point at different candidates the owner is asked. Where the can
 format the year decides only if every one of them has a year to compare, since the edition chosen
 there is what decides the origin.
 
+One catalogue number can cover dozens of releases and only the best `FETCH_LIMIT` of them are
+fetched, so a candidate that was never fetched may be as good as the ones that were. Rather than
+give up there, the collection is consulted: membership needs no request, fetched or not, and where
+exactly one candidate still in play is owned, that one is fetched and matched if it then passes
+`core`. Anything else is left for the owner.
+
 A release whose database row has a Discogs ID is skipped, so the command can be interrupted and
 run again. The files are written before the row, so an interruption between the two leaves the ID
 in the tags, where the next run finds it.
@@ -224,6 +230,10 @@ class _Chosen:
 
     candidate: Candidate
     reason: str
+
+
+# Fetches one more candidate's full release, and gives it back with its comparison redone.
+_Fetch = Callable[[int], tuple[Candidate, Comparison]]
 
 
 def backfill(
@@ -522,10 +532,23 @@ def _decide(
         comparisons = {c.discogs_id: compare(local, c) for c in ranked}
         if _add_master_years(local, ranked, comparisons, data, client, masters):
             comparisons = {c.discogs_id: compare(local, c) for c in ranked}
+
+        def fetch(discogs_id: int) -> tuple[Candidate, Comparison]:
+            """Fetch one more candidate's release, leaving `ranked` and `comparisons` with it.
+
+            Only the collection tiebreak asks for this, for the one owned candidate that the
+            fetch limit left unfetched. No master year is looked up for it: the collection is
+            what decided, not the year, and this is meant to cost one request.
+            """
+            index = next(i for i, c in enumerate(ranked) if c.discogs_id == discogs_id)
+            data[discogs_id] = client.release(discogs_id)
+            ranked[index] = _from_release(data[discogs_id])
+            comparisons[discogs_id] = compare(local, ranked[index])
+            return ranked[index], comparisons[discogs_id]
+
+        automatic = _automatic(local, ranked, comparisons, connection, fetch)
     except DiscogsError as error:
         return _Undecided(f"Discogs: {error}")
-
-    automatic = _automatic(local, ranked, comparisons, connection)
     if isinstance(automatic, _Chosen):
         comparison = comparisons[automatic.candidate.discogs_id]
         return _decision(
@@ -599,6 +622,7 @@ def _automatic(
     ranked: list[Candidate],
     comparisons: dict[int, Comparison],
     connection: sqlite3.Connection,
+    fetch: _Fetch,
 ) -> _Chosen | _Undecided:
     if not ranked:
         return _Undecided("no candidates")
@@ -611,7 +635,7 @@ def _automatic(
     if not matching:
         return _Undecided("no candidate matches label, catalogue number and tracks")
     if unfetched:
-        return _Undecided(f"{len(matching) + len(unfetched)} candidates may match")
+        return _owned_in_play(local, matching + unfetched, comparisons, connection, fetch)
     if len(matching) == 1:
         return _Chosen(matching[0], f"sole {format_family(matching[0].formats)} candidate")
 
@@ -640,6 +664,38 @@ def _automatic(
     if len(families) > 1:
         return _Undecided(f"candidates differ in format: {', '.join(sorted(families))}")
     return _Undecided(f"{counted} match")
+
+
+def _owned_in_play(
+    local: Local,
+    in_play: list[Candidate],
+    comparisons: dict[int, Comparison],
+    connection: sqlite3.Connection,
+    fetch: _Fetch,
+) -> _Chosen | _Undecided:
+    """The collection tiebreak, where a candidate that could match was never fetched.
+
+    These are the candidates the fetch limit refuses to choose between: the fetched ones that
+    pass `core` and the unfetched ones that pass `close`. Membership of the cached collection is
+    a local lookup, known for an unfetched candidate as well as a fetched one, so it is asked
+    before the owner is. One owned candidate decides, and it is fetched if the limit left it out:
+    that single request is the only extra one, since fetching every candidate is the expense the
+    limit exists to avoid.
+
+    Membership breaks a tie and nothing more. Two owned candidates settle nothing, and an owned
+    candidate that fails `core` once fetched is not a match, so both go to the owner.
+    """
+    undecided = _Undecided(f"{len(in_play)} candidates may match")
+    owned = [c for c in in_play if db.get_collection_item(connection, c.discogs_id) is not None]
+    if len(owned) != 1:
+        return undecided
+    candidate = owned[0]
+    comparison = comparisons[candidate.discogs_id]
+    if not candidate.fetched:
+        candidate, comparison = fetch(candidate.discogs_id)
+    if not comparison.core(local.placeholder):
+        return undecided
+    return _Chosen(candidate, f"in your collection decides between {len(in_play)} candidates")
 
 
 def _years_known(candidates: Iterable[Candidate]) -> bool:
