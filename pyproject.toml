@@ -1,7 +1,7 @@
 [project]
 name = "spindle"
-version = "0.1.0"
-description = "Rip audio CDs to FLAC, tag them from Discogs and file them into a music archive"
+version = "1.0.0"
+description = "Rip CDs to FLAC, tag them from Discogs and file them into a music archive"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

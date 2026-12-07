@@ -42,7 +42,7 @@ def _typer(help: str) -> typer.Typer:
     )
 
 
-app = _typer("Rip audio CDs to FLAC, tag them from Discogs and file them into the archive.")
+app = _typer("Rip CDs to FLAC, tag them from Discogs and file them into the archive.")
 collection_app = _typer("Work with the Discogs collection (sync).")
 db_app = _typer("Maintain the database (rebuild).")
 app.add_typer(collection_app, name="collection")
