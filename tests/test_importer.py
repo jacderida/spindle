@@ -598,3 +598,18 @@ def test_nothing_is_saved_without_changes(harness: Harness, grades: PendingGrade
     harness.run(collection_answer=False, grades=grades)
     assert harness.saved == []
     assert not harness.said("Grades")
+
+
+@pytest.mark.parametrize(
+    "error", [sqlite3.OperationalError("database is locked"), db.DatabaseError("no database")]
+)
+def test_failing_to_cache_the_saved_grades_is_a_warning(harness: Harness, error: Exception) -> None:
+    harness.stage()
+    harness.save_error = error
+    target = harness.run(collection_answer=False, grades=PendingGrades(7, MEDIA))
+    assert target == harness.target
+    assert harness.row().path == TARGET
+    assert harness.output[-1] == (
+        "Warning: the grades were saved to your Discogs collection, but the local cache could not "
+        f"be updated: {error}. Run: spindle collection sync"
+    )

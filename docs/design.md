@@ -145,7 +145,8 @@ is several runs later. Each answer is merged into the file, so that none loses a
 
 Neither question is asked again once its answer is stored and a disc of the release is ripped, so
 later discs of a set and `--resume` do not repeat them; an answer left by a run that ripped nothing
-is not relied on. The import deletes staging, so `add` reads the file before the import starts.
+is not relied on. Grades from such a run are discarded before asking again, so a run that cannot
+grade, or grades nothing, leaves none for the import to apply. The import deletes staging, so `add` reads the file before the import starts.
 
 ## Duplicate check outcomes
 
@@ -240,8 +241,9 @@ The owner grades every CD, and later vinyl, before selling the collection.
   read is warned about, and the rip goes on. At import, after any add to the collection, the
   changes are written to the chosen copy, or to the copy just added. When the new copy's instance
   is not known, the only copy in the collection is graded; with none or several, nothing is
-  written. A failure to write is a warning naming `spindle grade <id>`, never a failed import. The
-  standalone `import` grades nothing.
+  written. A failure to write is a warning naming `spindle grade <id>`, never a failed import, and
+  so is a failure to update the cache once Discogs has the grades, which names `collection sync`.
+  The standalone `import` grades nothing.
 
 ## Database
 

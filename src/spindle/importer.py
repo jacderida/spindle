@@ -411,5 +411,11 @@ def _save_grades(
             f"Warning: could not save the grades to Discogs: {str(error).rstrip('.')}. "
             f"Run: spindle grade {discogs_id}"
         )
+    except (db.DatabaseError, sqlite3.Error) as error:
+        # Only the cache is written after Discogs, so the grades themselves are saved.
+        echo(
+            f"Warning: the grades were saved to your Discogs collection, but the local cache "
+            f"could not be updated: {error}. Run: spindle collection sync"
+        )
     else:
         echo("Grades saved to your Discogs collection.")
