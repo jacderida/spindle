@@ -586,6 +586,11 @@ def test_resume_writes_grades_an_interrupted_import_kept(
     assert written(web) == [("7", "1", "Very Good (VG)")]
     assert "Grades saved to your Discogs collection." in result.output
     assert "Nothing to do" not in result.output
+    # And the steps the interrupted run never reached.
+    assert world.events[-1] == "eject"
+    assert result.output.splitlines()[-1] == (
+        "AccurateRip does not know CD1; all 3 tracks were self-verified by two passes."
+    )
     assert "Nothing to do: already imported" in world.add("--id", str(RELEASE), "--resume").output
 
 
@@ -619,4 +624,5 @@ def test_resume_makes_an_add_an_interrupted_import_owed(
     assert "Added to your Discogs collection." in result.output
     assert written(web) == [("555", "1", "Near Mint (NM or M-)")]
     assert "Grades saved to your Discogs collection." in result.output
+    assert world.events[-1] == "eject"
     assert "Nothing to do: already imported" in world.add("--id", str(RELEASE), "--resume").output

@@ -309,7 +309,7 @@ def _finish(context: AddContext, discogs_id: int, *, resume: bool) -> None:
         target = config.archive_dir / row.path if row and row.path else None
         if target and target.is_dir() and holds_flac(target):
             # An import interrupted after staging was deleted may not have finished with the
-            # collection.
+            # collection, nor reached the steps after it.
             if not finish_collection(
                 connection,
                 discogs_id,
@@ -319,6 +319,8 @@ def _finish(context: AddContext, discogs_id: int, *, resume: bool) -> None:
                 echo=echo,
             ):
                 echo(f"Nothing to do: already imported to {target}")
+                return
+            _after_import(context, discogs_id, accepted_review(connection, discogs_id))
             return
         raise AddStopped(
             f"No disc of release {discogs_id} is ripped. Run: spindle add --id {discogs_id}"
@@ -368,11 +370,15 @@ def _finish(context: AddContext, discogs_id: int, *, resume: bool) -> None:
         collection_answer=_stored_answer(config, discogs_id) or False,
         grades=_stored_grades(config, discogs_id),
     )
+    _after_import(context, discogs_id, release)
+
+
+def _after_import(context: AddContext, discogs_id: int, release: Release | None) -> None:
     _eject(context)
     # Last of all, and for every disc of the release: a set ripped one disc at a time left the
     # earlier discs' warnings far up the scrollback.
-    if block := release_block(connection, discogs_id, release):
-        echo(block)
+    if release is not None and (block := release_block(context.connection, discogs_id, release)):
+        context.echo(block)
 
 
 def _eject(context: AddContext) -> None:
