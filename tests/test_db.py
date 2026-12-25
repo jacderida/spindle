@@ -343,10 +343,10 @@ def test_collection_is_replaced_atomically(connection: sqlite3.Connection) -> No
     assert [row.discogs_id for row in db.list_collection(connection)] == [3]
 
 
-def test_migration_adds_pending_grades_to_an_existing_database(
+def test_migration_adds_pending_collection_to_an_existing_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A database at version 5 keeps its copies and gains an empty pending grades table."""
+    """A database at version 5 keeps its copies and gains an empty pending collection table."""
     path = tmp_path / "spindle.db"
     every = list(db.MIGRATIONS)
     monkeypatch.setattr(db, "MIGRATIONS", every[:5])
@@ -359,16 +359,17 @@ def test_migration_adds_pending_grades_to_an_existing_database(
     connection = db.connect(path)
     assert pragma(connection, "user_version") == len(every) == 6
     assert [row.instance_id for row in db.list_collection_instances(connection)] == [1]
-    assert db.get_pending_grades(connection, 7) is None
+    assert db.get_pending_collection(connection, 7) is None
     connection.close()
 
 
-def test_pending_grades(connection: sqlite3.Connection) -> None:
-    row = db.PendingGradesRow(discogs_id=7, instance_id=None, changes='{"notes": ""}')
-    db.upsert_pending_grades(connection, row)
-    assert db.get_pending_grades(connection, 7) == row
-    newer = db.PendingGradesRow(discogs_id=7, instance_id=555, changes='{"notes": ""}')
-    db.upsert_pending_grades(connection, newer)
-    assert db.get_pending_grades(connection, 7) == newer
-    db.delete_pending_grades(connection, 7)
-    assert db.get_pending_grades(connection, 7) is None
+def test_pending_collection(connection: sqlite3.Connection) -> None:
+    row = db.PendingCollectionRow(discogs_id=7, add_to_collection=True, changes='{"notes": ""}')
+    db.upsert_pending_collection(connection, row)
+    assert db.get_pending_collection(connection, 7) == row
+    done = db.PendingCollectionRow(discogs_id=7, add_to_collection=False, instance_id=555)
+    db.upsert_pending_collection(connection, done)
+    assert db.get_pending_collection(connection, 7) == done
+    assert db.get_pending_collection(connection, 7).add_to_collection is False
+    db.delete_pending_collection(connection, 7)
+    assert db.get_pending_collection(connection, 7) is None

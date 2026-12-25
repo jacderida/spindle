@@ -587,3 +587,36 @@ def test_resume_writes_grades_an_interrupted_import_kept(
     assert "Grades saved to your Discogs collection." in result.output
     assert "Nothing to do" not in result.output
     assert "Nothing to do: already imported" in world.add("--id", str(RELEASE), "--resume").output
+
+
+def test_resume_makes_an_add_an_interrupted_import_owed(
+    world: World, web: respx.MockRouter
+) -> None:
+    # Not owned: no copies when `add` asks, none when the resume checks, then the new one.
+    web["copies"].side_effect = [
+        httpx.Response(404),
+        httpx.Response(404),
+        copies(copy_item(555, 1)),
+    ]
+    # Stopped in the add, after the release is recorded and staging is deleted.
+    responses = iter([None, httpx.Response(201, json={"instance_id": 555})])
+
+    def stop_once(request: httpx.Request) -> httpx.Response:
+        if (response := next(responses)) is None:
+            raise Interrupted
+        return response
+
+    web["collect"].side_effect = stop_once
+    world.answers = ["a", "nm", "", ""]
+    world.confirms = [True]
+    with pytest.raises(Interrupted):
+        CliRunner().invoke(cli.app, ["add", "--id", str(RELEASE)])
+    assert not (world.staging / str(RELEASE)).exists()
+
+    world.events.clear()
+    result = world.add("--id", str(RELEASE), "--resume")
+    assert world.asked() == []
+    assert "Added to your Discogs collection." in result.output
+    assert written(web) == [("555", "1", "Near Mint (NM or M-)")]
+    assert "Grades saved to your Discogs collection." in result.output
+    assert "Nothing to do: already imported" in world.add("--id", str(RELEASE), "--resume").output

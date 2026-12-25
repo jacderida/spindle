@@ -225,12 +225,13 @@ def _initial_schema(connection: sqlite3.Connection) -> None:
 
 
 @dataclass(frozen=True, kw_only=True)
-class PendingGradesRow:
-    """Grades asked for by `add`, kept from the import until they have been written to Discogs."""
+class PendingCollectionRow:
+    """What an import still owes the Discogs collection, kept until it is done or reported."""
 
     discogs_id: int
-    instance_id: int | None  # None for the only copy in the collection
-    changes: str  # JSON: the changed fields, by name, with "" meaning clear
+    add_to_collection: bool  # the release is still to be added
+    instance_id: int | None = None  # the copy to grade; None for the new copy, or the only one
+    changes: str | None = None  # JSON: the grades, by field, with "" meaning clear; None for none
 
 
 def _add_review_accepted_at(connection: sqlite3.Connection) -> None:
@@ -269,13 +270,14 @@ def _add_collection_instances(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
-def _add_pending_grades(connection: sqlite3.Connection) -> None:
+def _add_pending_collection(connection: sqlite3.Connection) -> None:
     connection.execute(
         """
-        CREATE TABLE pending_grades (
+        CREATE TABLE pending_collection (
             discogs_id INTEGER PRIMARY KEY,
+            add_to_collection INTEGER NOT NULL,
             instance_id INTEGER,
-            changes TEXT NOT NULL
+            changes TEXT
         )
         """
     )
@@ -289,7 +291,7 @@ MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     _add_rip_times,
     _add_accuraterip_known,
     _add_collection_instances,
-    _add_pending_grades,
+    _add_pending_collection,
 ]
 
 
@@ -556,24 +558,28 @@ def list_collection_instances(
     )
 
 
-# Pending grades: kept by the import until they are written, so an interruption cannot lose them.
+# Pending collection work: the add and the grades an import owes Discogs, kept until done, so that
+# an interruption cannot lose them.
 
 
-def upsert_pending_grades(connection: sqlite3.Connection, row: PendingGradesRow) -> None:
-    _upsert(connection, "pending_grades", row, ("discogs_id",))
+def upsert_pending_collection(connection: sqlite3.Connection, row: PendingCollectionRow) -> None:
+    _upsert(connection, "pending_collection", row, ("discogs_id",))
 
 
-def get_pending_grades(connection: sqlite3.Connection, discogs_id: int) -> PendingGradesRow | None:
-    return _one(
+def get_pending_collection(
+    connection: sqlite3.Connection, discogs_id: int
+) -> PendingCollectionRow | None:
+    row = _one(
         connection,
-        PendingGradesRow,
-        "SELECT * FROM pending_grades WHERE discogs_id = ?",
+        PendingCollectionRow,
+        "SELECT * FROM pending_collection WHERE discogs_id = ?",
         discogs_id,
     )
+    return replace(row, add_to_collection=bool(row.add_to_collection)) if row else None
 
 
-def delete_pending_grades(connection: sqlite3.Connection, discogs_id: int) -> None:
-    connection.execute("DELETE FROM pending_grades WHERE discogs_id = ?", (discogs_id,))
+def delete_pending_collection(connection: sqlite3.Connection, discogs_id: int) -> None:
+    connection.execute("DELETE FROM pending_collection WHERE discogs_id = ?", (discogs_id,))
 
 
 # Timestamps
