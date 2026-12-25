@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator
 
 import httpx
@@ -92,6 +93,77 @@ def test_add_to_collection(api: respx.MockRouter, client: DiscogsClient) -> None
     api.get("/oauth/identity").respond(json={"username": "someone"})
     route = api.post("/users/someone/collection/folders/1/releases/42").respond(201, json={})
     client.add_to_collection(42)
+    assert route.call_count == 1
+
+
+def test_add_to_collection_returns_the_new_instance(
+    api: respx.MockRouter, client: DiscogsClient
+) -> None:
+    api.get("/oauth/identity").respond(json={"username": "someone"})
+    api.post("/users/someone/collection/folders/1/releases/42").respond(
+        201, json={"instance_id": 3, "resource_url": "https://api.discogs.com/..."}
+    )
+    assert client.add_to_collection(42) == 3
+
+
+def test_add_to_collection_without_an_instance_in_the_response(
+    api: respx.MockRouter, client: DiscogsClient
+) -> None:
+    api.get("/oauth/identity").respond(json={"username": "someone"})
+    api.post("/users/someone/collection/folders/1/releases/42").respond(201, content=b"")
+    assert client.add_to_collection(42) is None
+
+
+def test_collection_fields(api: respx.MockRouter, client: DiscogsClient) -> None:
+    api.get("/oauth/identity").respond(json={"username": "someone"})
+    api.get("/users/someone/collection/fields").respond(
+        json={"fields": [{"id": 1, "name": "Media Condition"}]}
+    )
+    assert client.collection_fields() == [{"id": 1, "name": "Media Condition"}]
+
+
+def test_collection_copies_follow_pages(api: respx.MockRouter, client: DiscogsClient) -> None:
+    api.get("/oauth/identity").respond(json={"username": "someone"})
+    api.get("/users/someone/collection/releases/42").mock(
+        side_effect=[
+            page("releases", [{"instance_id": 1}], 1, 2),
+            page("releases", [{"instance_id": 2}], 2, 2),
+        ]
+    )
+    assert client.collection_copies(42) == [{"instance_id": 1}, {"instance_id": 2}]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [httpx.Response(404), page("releases", [], 1, 0)],
+    ids=["not found", "empty"],
+)
+def test_a_release_not_owned_has_no_copies(
+    api: respx.MockRouter, client: DiscogsClient, response: httpx.Response
+) -> None:
+    api.get("/oauth/identity").respond(json={"username": "someone"})
+    api.get("/users/someone/collection/releases/42").mock(return_value=response)
+    assert client.collection_copies(42) == []
+
+
+def test_set_collection_field(api: respx.MockRouter, client: DiscogsClient) -> None:
+    api.get("/oauth/identity").respond(json={"username": "someone"})
+    route = api.post(
+        "/users/someone/collection/folders/5/releases/42/instances/7/fields/2"
+    ).respond(204)
+    client.set_collection_field(5, 42, 7, 2, "Very Good (VG)")
+    request = route.calls.last.request
+    assert json.loads(request.content) == {"value": "Very Good (VG)"}
+    assert request.headers["Content-Type"] == "application/json"
+
+
+def test_a_failed_field_write_is_not_repeated(api: respx.MockRouter, client: DiscogsClient) -> None:
+    api.get("/oauth/identity").respond(json={"username": "someone"})
+    route = api.post(
+        "/users/someone/collection/folders/5/releases/42/instances/7/fields/2"
+    ).respond(502)
+    with pytest.raises(DiscogsError):
+        client.set_collection_field(5, 42, 7, 2, "")
     assert route.call_count == 1
 
 

@@ -179,6 +179,40 @@ every case.
 `not-found`, and null for the other two, which must never be read as false. A disc ripped before
 the column existed is null as well, and is treated like any other unanswered disc.
 
+## Grading
+
+The owner grades every CD, and later vinyl, before selling the collection.
+
+- **Source of truth**: the owner's Discogs collection, in the standard `Media Condition`, `Sleeve
+  Condition` and `Notes` fields of each copy (collection instance). spindle reads and writes those
+  fields; it keeps no grade of its own.
+- **Scale**: the standard Discogs one, hard-coded in `spindle/grading.py` rather than read from
+  Discogs. Codes are typed case-insensitively; `M-` is accepted for `NM`.
+
+  | Code | Discogs value | Media | Sleeve |
+  |---|---|---|---|
+  | `M` | `Mint (M)` | yes | yes |
+  | `NM` | `Near Mint (NM or M-)` | yes | yes |
+  | `VG+` | `Very Good Plus (VG+)` | yes | yes |
+  | `VG` | `Very Good (VG)` | yes | yes |
+  | `G+` | `Good Plus (G+)` | yes | yes |
+  | `G` | `Good (G)` | yes | yes |
+  | `F` | `Fair (F)` | yes | yes |
+  | `P` | `Poor (P)` | yes | yes |
+  | `Generic` | `Generic` | no | yes |
+  | `Not Graded` | `Not Graded` | no | yes |
+  | `No Cover` | `No Cover` | no | yes |
+
+  The full Discogs value is what is stored. The short code is what is shown; a stored value not on
+  the scale is shown as it is.
+- **Cache**: `collection_instances` holds one row per copy with its grades and notes. `collection
+  sync` replaces it along with `collection`, and `grade` updates the row of the copy it wrote. A
+  copy counts as graded only when both its media and sleeve are; notes do not count.
+- **Prompts**: `grade` reads the release's copies live, since the cache may be stale, and asks which
+  one when there are several. It asks for the media, the sleeve and then the notes, each showing
+  the current value. Enter keeps a value and `-` clears it; an unknown code, or a sleeve-only code
+  for the media, is asked again. Only the fields that changed are written, one request each.
+
 ## Database
 
 SQLite at `/mnt/music/sorted/spindle.db`.
@@ -189,7 +223,9 @@ SQLite at `/mnt/music/sorted/spindle.db`.
   an entry for the disc, rip log, timestamps, and how long the rip took.
 - `tracks`: disc, track number, CRC32 per pass, how long each of the first two passes took,
   AccurateRip checksums, verification result.
-- `collection`: a cache of the owner's Discogs collection.
+- `collection`: a cache of the owner's Discogs collection, one row per release.
+- `collection_instances`: every copy in the collection, by Discogs instance ID, with its release,
+  folder, media and sleeve grades and notes. A release owned twice has two rows.
 
 Origin is one of `cd`, `digital`, `unknown`. New rips are `cd`. Some existing releases were bought
 as downloads, which is why origin is recorded.
@@ -207,8 +243,10 @@ as downloads, which is why origin is recorded.
 | `add --id/--barcode/--catno [--resume]` | Chains everything for one CD |
 | `backfill [--redo <path>]` | Matches existing releases to Discogs IDs |
 | `retag <path>` | Re-runs review, tags and naming for one existing release |
-| `collection sync` | Refreshes the cached Discogs collection |
+| `collection sync` | Refreshes the cached Discogs collection, grades included |
+| `grade <id>` | Grades the media and sleeve of one copy of a release in the Discogs collection |
 | `status` | Read-only summary of progress |
+| `status --ungraded` | Also lists the collection items without both grades |
 | `db rebuild` | Regenerates release rows from tags |
 
 ## Out of scope

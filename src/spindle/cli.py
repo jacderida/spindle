@@ -19,6 +19,7 @@ from spindle.collection import sync_collection
 from spindle.config import ConfigError, load_config
 from spindle.discogs import DiscogsClient, DiscogsError
 from spindle.encode import encode_release
+from spindle.grading import GradingError, grade_release
 from spindle.importer import ImportFailed, import_release
 from spindle.rebuild import rebuild as rebuild_database
 from spindle.release import fetch_release
@@ -305,14 +306,14 @@ def import_(
     try:
         config = load_config()
 
-        def add_to_collection(number: int) -> None:
+        def add_to_collection(number: int) -> int | None:
             # Called after the files have moved, so a missing token only earns a warning.
             try:
                 token = config.require_discogs_token()
             except ConfigError as error:
                 raise DiscogsError(str(error)) from error
             with DiscogsClient(token) as client:
-                client.add_to_collection(number)
+                return client.add_to_collection(number)
 
         with closing(db.connect(config.database)) as connection:
             import_release(
@@ -520,16 +521,39 @@ def retag(
 
 
 @app.command()
+def grade(release_id: ReleaseId) -> None:
+    """Grade the media and sleeve of a release in your Discogs collection."""
+    try:
+        config = load_config()
+        token = config.require_discogs_token()
+        with closing(db.connect(config.database)) as connection, DiscogsClient(token) as client:
+            changed = grade_release(client, connection, release_id, ask=_ask, echo=typer.echo)
+    except (
+        ConfigError,
+        DiscogsError,
+        GradingError,
+        db.DatabaseError,
+        sqlite3.Error,
+        OSError,
+    ) as error:
+        _fail(str(error))
+    typer.echo("Saved." if changed else "Nothing changed.")
+
+
+@app.command()
 def status(
     missing: Annotated[
         bool, typer.Option("--missing", help="List the collection CDs not yet in the archive.")
+    ] = False,
+    ungraded: Annotated[
+        bool, typer.Option("--ungraded", help="List the collection items without a grade.")
     ] = False,
 ) -> None:
     """Summarise progress without changing anything."""
     try:
         config = load_config()
         with closing(_read_only(config.database)) as connection:
-            summary = format_status(config, connection, missing=missing)
+            summary = format_status(config, connection, missing=missing, ungraded=ungraded)
     except (ConfigError, db.DatabaseError, sqlite3.Error, OSError) as error:
         _fail(str(error))
     typer.echo(summary)
@@ -553,6 +577,7 @@ def sync() -> None:
         _fail(str(error))
     typer.echo(f"stored: {report.stored}")
     typer.echo(f"CDs: {report.cds}")
+    typer.echo(f"copies: {report.copies}")
 
 
 @db_app.command()

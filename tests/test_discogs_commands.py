@@ -1,4 +1,4 @@
-"""`search` and `collection sync` from the command line, against a mocked API."""
+"""`search`, `collection sync` and `grade` from the command line, against a mocked API."""
 
 import json
 from collections.abc import Iterator
@@ -15,6 +15,11 @@ from spindle.discogs import BASE_URL
 
 FIXTURES = Path(__file__).parent / "fixtures" / "discogs"
 COLLECTION_PATH = "/users/someone/collection/folders/0/releases"
+FIELDS_PATH = "/users/someone/collection/fields"
+COPIES_PATH = "/users/someone/collection/releases/42"
+FIELD_PATH = (
+    "/users/someone/collection/folders/{folder}/releases/42/instances/{instance}/fields/{field}"
+)
 
 runner = CliRunner()
 
@@ -39,6 +44,7 @@ def api() -> Iterator[respx.MockRouter]:
         router.get("/database/search").respond(json=fixture("search"))
         router.get("/oauth/identity").respond(json={"username": "someone"})
         router.get(COLLECTION_PATH).respond(json=fixture("collection"))
+        router.get(FIELDS_PATH, name="fields").respond(json=fixture("collection_fields"))
         router.get("/releases/200", name="release").respond(
             json={
                 "identifiers": [
@@ -55,14 +61,23 @@ def stored(database: Path) -> list[db.CollectionRow]:
         return db.list_collection(connection)
 
 
+def copies(database: Path) -> list[db.CollectionInstanceRow]:
+    with closing(db.connect(database)) as connection:
+        return db.list_collection_instances(connection)
+
+
 def test_sync(database: Path, api: respx.MockRouter) -> None:
     with closing(db.connect(database)) as connection:
         db.upsert_collection_item(connection, db.CollectionRow(discogs_id=999))
+        db.upsert_collection_instance(
+            connection, db.CollectionInstanceRow(instance_id=9990, discogs_id=999, folder_id=1)
+        )
 
     result = runner.invoke(app, ["collection", "sync"])
 
     assert result.exit_code == 0, result.output
-    assert "stored: 2\nCDs: 1\n" in result.output
+    assert "stored: 2\nCDs: 1\ncopies: 3\n" in result.output
+    assert api["fields"].call_count == 1
     cd, vinyl = stored(database)
     assert (cd.discogs_id, cd.master_id, cd.label, cd.catno, cd.artist, cd.title, cd.year) == (
         200,
@@ -75,6 +90,34 @@ def test_sync(database: Path, api: respx.MockRouter) -> None:
     )
     assert (cd.formats, cd.barcodes) == ("CD, Album", "5021603000303")
     assert (vinyl.discogs_id, vinyl.barcodes) == (300, "")
+    # Release 200 is owned twice, and the vinyl has no grades at all.
+    graded, other, ungraded = copies(database)
+    assert graded == db.CollectionInstanceRow(
+        instance_id=2000,
+        discogs_id=200,
+        folder_id=1,
+        media_condition="Very Good Plus (VG+)",
+        sleeve_condition="Near Mint (NM or M-)",
+        notes="Small scratch on track 3",
+        synced_at=graded.synced_at,
+    )
+    assert (other.instance_id, other.discogs_id, other.folder_id) == (2001, 200, 5)
+    assert (other.media_condition, other.sleeve_condition, other.notes) == ("Mint (M)", None, None)
+    assert (ungraded.instance_id, ungraded.discogs_id) == (3000, 300)
+    assert (ungraded.media_condition, ungraded.sleeve_condition, ungraded.notes) == (None,) * 3
+
+
+def test_sync_fails_clearly_without_the_grade_fields(database: Path, api: respx.MockRouter) -> None:
+    with closing(db.connect(database)) as connection:
+        db.upsert_collection_item(connection, db.CollectionRow(discogs_id=999))
+    fields = fixture("collection_fields")["fields"]
+    api["fields"].respond(json={"fields": [f for f in fields if f["name"] != "Media Condition"]})
+
+    result = runner.invoke(app, ["collection", "sync"])
+
+    assert result.exit_code == 1
+    assert "Your Discogs collection has no field named `Media Condition`." in result.output
+    assert [row.discogs_id for row in stored(database)] == [999]
 
 
 def test_a_second_sync_reuses_cached_barcodes(database: Path, api: respx.MockRouter) -> None:
@@ -93,6 +136,7 @@ def test_a_failed_sync_keeps_the_old_cache(database: Path, api: respx.MockRouter
 
     assert result.exit_code == 1
     assert [row.discogs_id for row in stored(database)] == [999]
+    assert copies(database) == []
 
 
 @pytest.mark.parametrize(
@@ -146,9 +190,136 @@ def test_search_rejects_bad_arguments(database: Path, args: list[str]) -> None:
     assert result.exit_code == 2
 
 
-@pytest.mark.parametrize("args", [["search", "--catno", "X"], ["collection", "sync"]])
+@pytest.mark.parametrize(
+    "args", [["search", "--catno", "X"], ["collection", "sync"], ["grade", "42"]]
+)
 def test_missing_token(database: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]) -> None:
     monkeypatch.delenv("DISCOGS_TOKEN")
     result = runner.invoke(app, args)
     assert result.exit_code == 1
     assert "No Discogs token" in result.output
+
+
+def copy_item(instance_id: int, folder_id: int, **notes: str) -> dict:
+    """One copy of release 42 as Discogs lists it. `notes` maps a field ID, as `f1`, to a value."""
+    return {
+        "id": 42,
+        "instance_id": instance_id,
+        "folder_id": folder_id,
+        "notes": [{"field_id": int(key[1:]), "value": value} for key, value in notes.items()],
+        "basic_information": {"id": 42, "title": "Graded", "formats": [{"name": "Vinyl"}]},
+    }
+
+
+def owned(api: respx.MockRouter, *items: dict) -> None:
+    api.get(COPIES_PATH).respond(
+        json={"pagination": {"page": 1, "pages": 1}, "releases": list(items)}
+    )
+
+
+def field_route(api: respx.MockRouter, folder: int, instance: int, field: int) -> respx.Route:
+    path = FIELD_PATH.format(folder=folder, instance=instance, field=field)
+    return api.post(path).respond(204)
+
+
+def posted(route: respx.Route) -> list[dict]:
+    return [json.loads(call.request.content) for call in route.calls]
+
+
+@pytest.mark.parametrize(
+    "response", [{"status_code": 404}, {"json": {"releases": [], "pagination": {"pages": 0}}}]
+)
+def test_grade_a_release_not_owned(database: Path, api: respx.MockRouter, response: dict) -> None:
+    api.get(COPIES_PATH).respond(**response)
+
+    result = runner.invoke(app, ["grade", "42"])
+
+    assert result.exit_code == 1
+    assert "Release 42 is not in your Discogs collection." in result.output
+    assert api["fields"].call_count == 0
+
+
+def test_grade_one_copy(database: Path, api: respx.MockRouter) -> None:
+    owned(api, copy_item(7, 3, f1="Good (G)", f2="Very Good (VG)", f3="Cracked case"))
+    routes = {field: field_route(api, 3, 7, field) for field in (1, 2, 3)}
+
+    result = runner.invoke(app, ["grade", "42"], input="vg+\n\n\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Media condition [G] (" in result.output
+    assert "Sleeve condition [VG] (" in result.output
+    assert "Notes [Cracked case] (" in result.output
+    assert result.output.endswith("Saved.\n")
+    # Only the media grade changed, so only it is written.
+    assert posted(routes[1]) == [{"value": "Very Good Plus (VG+)"}]
+    assert routes[2].call_count == routes[3].call_count == 0
+    (cached,) = copies(database)
+    assert (cached.instance_id, cached.discogs_id, cached.folder_id) == (7, 42, 3)
+    assert (cached.media_condition, cached.sleeve_condition, cached.notes) == (
+        "Very Good Plus (VG+)",
+        "Very Good (VG)",
+        "Cracked case",
+    )
+    assert cached.synced_at
+
+
+def test_grade_clears_a_field(database: Path, api: respx.MockRouter) -> None:
+    owned(api, copy_item(7, 3, f1="Good (G)", f3="Cracked case"))
+    routes = {field: field_route(api, 3, 7, field) for field in (1, 2, 3)}
+
+    result = runner.invoke(app, ["grade", "42"], input="\nno cover\n-\n")
+
+    assert result.exit_code == 0, result.output
+    assert routes[1].call_count == 0
+    assert posted(routes[2]) == [{"value": "No Cover"}]
+    assert posted(routes[3]) == [{"value": ""}]
+    (cached,) = copies(database)
+    assert (cached.media_condition, cached.sleeve_condition, cached.notes) == (
+        "Good (G)",
+        "No Cover",
+        None,
+    )
+
+
+def test_grade_one_of_two_copies(database: Path, api: respx.MockRouter) -> None:
+    owned(api, copy_item(7, 3, f1="Mint (M)"), copy_item(8, 5, f2="Generic"))
+    first = field_route(api, 3, 7, 1)
+    second = field_route(api, 5, 8, 1)
+
+    result = runner.invoke(app, ["grade", "42"], input="2\nnm\n\n\n")
+
+    assert result.exit_code == 0, result.output
+    assert "  1  folder 3  media: M, sleeve: -\n" in result.output
+    assert "  2  folder 5  media: -, sleeve: Generic\n" in result.output
+    assert "Sleeve condition [Generic]" in result.output
+    assert first.call_count == 0
+    assert posted(second) == [{"value": "Near Mint (NM or M-)"}]
+    (cached,) = copies(database)
+    assert (cached.instance_id, cached.media_condition, cached.sleeve_condition) == (
+        8,
+        "Near Mint (NM or M-)",
+        "Generic",
+    )
+
+
+def test_grade_with_nothing_changed(database: Path, api: respx.MockRouter) -> None:
+    owned(api, copy_item(7, 3, f1="Mint (M)"))
+    route = field_route(api, 3, 7, 1)
+
+    result = runner.invoke(app, ["grade", "42"], input="m\n\n\n")
+
+    assert result.exit_code == 0, result.output
+    assert result.output.endswith("Nothing changed.\n")
+    assert route.call_count == 0
+    assert copies(database) == []
+
+
+def test_grade_reports_a_failed_write(database: Path, api: respx.MockRouter) -> None:
+    owned(api, copy_item(7, 3))
+    api.post(FIELD_PATH.format(folder=3, instance=7, field=1)).respond(500)
+
+    result = runner.invoke(app, ["grade", "42"], input="vg\n\n\n")
+
+    assert result.exit_code == 1
+    assert "Discogs returned 500" in result.output
+    assert copies(database) == []

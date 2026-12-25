@@ -72,10 +72,44 @@ class DiscogsClient:
         path = f"/users/{self.username()}/collection/folders/{ALL_FOLDER}/releases"
         return self._pages(path, "releases", {})
 
-    def add_to_collection(self, release_id: int) -> None:
-        """Add a release to the owner's Uncategorized folder."""
+    def add_to_collection(self, release_id: int) -> int | None:
+        """Add a release to the owner's Uncategorized folder and return the new instance's ID.
+
+        The release has been added once Discogs accepts the request, so a response without the ID
+        gives None rather than an error.
+        """
         folder = f"/users/{self.username()}/collection/folders/{UNCATEGORIZED_FOLDER}"
-        self._request("POST", f"{BASE_URL}{folder}/releases/{release_id}")
+        response = self._request("POST", f"{BASE_URL}{folder}/releases/{release_id}")
+        try:
+            data = response.json()
+        except ValueError:
+            return None
+        instance_id = data.get("instance_id") if isinstance(data, dict) else None
+        return instance_id if isinstance(instance_id, int) else None
+
+    def collection_fields(self) -> list[Json]:
+        """The fields each collection item has, such as `Media Condition` and `Notes`."""
+        return self._json("GET", f"/users/{self.username()}/collection/fields").get("fields") or []
+
+    def collection_copies(self, release_id: int) -> list[Json]:
+        """Every copy of one release in the owner's collection; none if it is not owned."""
+        path = f"/users/{self.username()}/collection/releases/{release_id}"
+        try:
+            return self._pages(path, "releases", {})
+        except DiscogsError as error:
+            if error.status != 404:
+                raise
+            return []
+
+    def set_collection_field(
+        self, folder_id: int, release_id: int, instance_id: int, field_id: int, value: str
+    ) -> None:
+        """Set one field of one copy in the collection. An empty value clears it."""
+        path = (
+            f"/users/{self.username()}/collection/folders/{folder_id}/releases/{release_id}"
+            f"/instances/{instance_id}/fields/{field_id}"
+        )
+        self._request("POST", f"{BASE_URL}{path}", json={"value": value})
 
     def download_image(self, url: str) -> bytes:
         return self._request("GET", url).content

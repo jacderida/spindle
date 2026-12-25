@@ -18,6 +18,7 @@ TOP_LEVEL = [
     "add",
     "backfill",
     "retag",
+    "grade",
     "status",
     "collection",
     "db",

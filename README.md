@@ -8,8 +8,14 @@ The project is at an early stage. These commands are implemented:
 
 - `spindle search --barcode <digits>` or `--catno <text>`, optionally narrowed with `--artist` and
   `--title`, lists matching CD releases on Discogs. `*` marks one in your collection.
-- `spindle collection sync` caches your Discogs collection. The first run fetches each CD to get its
-  barcodes, so it takes about a minute for every 60 CDs.
+- `spindle collection sync` caches your Discogs collection, including each copy's media and sleeve
+  grades and notes. The first run fetches each CD to get its barcodes, so it takes about a minute
+  for every 60 CDs.
+- `spindle grade <discogs-id>` grades a release in your Discogs collection, of any format. It asks
+  which copy if you own more than one, then for the media condition, the sleeve condition and the
+  notes, each showing the current value: type a short code such as `VG+` or `NM`, press Enter to
+  keep the value or type `-` to clear it. The changes are written to the Discogs collection, which
+  holds the grades, and to the local cache.
 - `spindle rip <discogs-id> [--disc N]` rips the audio tracks of the disc in the drive into
   `<staging_dir>/<discogs-id>/CD<N>/`. Each track is checked against
   [AccurateRip](http://www.accuraterip.com); a track AccurateRip does not confirm, or any track of a
@@ -34,7 +40,9 @@ The project is at an early stage. These commands are implemented:
   after each disc and prints the command for the next, ending with `--disc N`. After a failure,
   `--resume` carries on from what is staged. Once the release is imported it names the unconfirmed
   tracks of every one of its discs, including the discs ripped by earlier runs.
-- `spindle status` summarises progress. `--missing` lists the collection CDs not yet archived.
+- `spindle status` summarises progress, including how many collection items are not yet graded.
+  `--missing` lists the collection CDs not yet archived, and `--ungraded` lists the items without
+  both a media and a sleeve grade.
 - `spindle db rebuild` records the releases already in the archive in the database.
 
 Unconfirmed results are the only thing spindle colours, in those blocks and in the `status`
