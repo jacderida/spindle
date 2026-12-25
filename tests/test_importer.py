@@ -738,3 +738,50 @@ def test_an_answer_asked_at_import_is_not_kept(harness: Harness) -> None:
     harness.add_error = Interrupted()
     interrupted_import(harness)
     assert harness.owed() is None
+
+
+def test_an_add_never_sent_is_made_even_when_a_copy_is_there(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The cache missed copy 7, which was graded. Interrupted before the add was sent, the resume
+    # makes it, as the import would have, without reading the collection.
+    harness.stage()
+
+    def stop(*args: object) -> None:
+        raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(importer, "_start_add", stop)
+        interrupted_import(harness, collection_answer=True, grades=PendingGrades(7, MEDIA))
+    assert not harness.owed().add_started
+
+    harness.copies = [db.CollectionInstanceRow(instance_id=7, discogs_id=RELEASE, folder_id=1)]
+    harness.copies_error = AssertionError("the collection was read")
+    harness.new_instance = 555
+    assert harness.finish()
+    assert harness.added == [RELEASE]
+    assert harness.saved == [(RELEASE, 7, MEDIA)]
+    assert harness.owed() is None
+
+
+@pytest.mark.parametrize("grades", [PendingGrades(7, MEDIA), PendingGrades(7, {}), None])
+def test_an_add_in_flight_beside_a_copy_already_there_is_reported(
+    harness: Harness, grades: PendingGrades | None
+) -> None:
+    # The cache missed copy 7. The add was sent, so copy 7 may or may not be all there is.
+    harness.stage()
+    harness.add_error = Interrupted()
+    interrupted_import(harness, collection_answer=True, grades=grades)
+    assert harness.owed().add_started
+
+    harness.copies = [db.CollectionInstanceRow(instance_id=7, discogs_id=RELEASE, folder_id=1)]
+    assert harness.finish()
+    assert harness.added == []
+    assert any(
+        "interrupted while adding the release to your Discogs collection, which now holds 1 copy"
+        in line
+        and "Check your collection" in line
+        for line in harness.output
+    )
+    assert harness.saved == ([(RELEASE, 7, MEDIA)] if grades and grades.changes else [])
+    assert harness.owed() is None

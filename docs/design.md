@@ -150,9 +150,14 @@ grade, or grades nothing, leaves none for the import to apply. The import delete
 reads the file before the import starts. The import keeps the grades, and an add to the collection
 already agreed, in the `pending_collection` table, recorded in the same transaction as the release,
 until each is done or its failure reported. An import interrupted after staging is deleted therefore
-loses nothing: `add --resume` finds the release imported and finishes what it owed. An add that was
-in flight may have reached Discogs, so the resume reads the collection first and adds the release
-only if it holds no copy, never making a second one.
+loses nothing: `add --resume` finds the release imported and finishes what it owed. An add never
+sent is made, as the import would have made it. The import records that the add is about to be sent
+before sending it, and an add that was in flight may have reached Discogs, so for that one the
+resume reads the collection first. With no copy it makes the add. Copies are taken for the add's own
+only when grades for the new copy were asked while the collection held none; otherwise they may have
+been there before, missed by the cache, and the resume says so instead of adding a possible second
+copy. Either way it then writes the grades, ejects the disc and lists the release's unconfirmed
+tracks, the steps the interrupted run never reached.
 
 ## Duplicate check outcomes
 
@@ -265,8 +270,9 @@ SQLite at `/mnt/music/sorted/spindle.db`.
 - `collection_instances`: every copy in the collection, by Discogs instance ID, with its release,
   folder, media and sleeve grades and notes. A release owned twice has two rows.
 - `pending_collection`: what an import owes the Discogs collection, by release, kept until done:
-  whether the release is still to be added, and the grades `add` asked for, as the copy's instance
-  ID (null for the new copy, or the only one) and the changed fields as JSON.
+  whether the release is still to be added and whether that request may have been sent, and the
+  grades `add` asked for, as the copy's instance ID (null for the new copy, or the only one) and
+  the changed fields as JSON.
 
 Origin is one of `cd`, `digital`, `unknown`. New rips are `cd`. Some existing releases were bought
 as downloads, which is why origin is recorded.

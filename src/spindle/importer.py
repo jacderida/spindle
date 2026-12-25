@@ -136,6 +136,8 @@ def import_release(
             db.upsert_pending_collection(connection, owed)
     _delete_staging(staging, echo)
     echo(f"Imported to {target}")
+    if owed.add_to_collection:
+        _start_add(connection, owed)
     added = _offer_collection(
         connection,
         discogs_id,
@@ -167,31 +169,55 @@ def finish_collection(
 ) -> bool:
     """Finish what an interrupted import owed the collection. Returns whether it owed anything.
 
-    An add that was in flight may have reached Discogs, and making it again would leave a second
-    copy, so the collection is read first and the release added only if it holds no copy.
+    An add never sent is made, as the import would have made it. One that was in flight may have
+    reached Discogs, and making it again would leave a second copy, so the collection is read first.
+    With no copy, the add is made. Copies there are the add's own only when grades for the new copy
+    were asked while the collection held none; otherwise they may have been there before, the
+    cache having missed them, so which it is is reported rather than guessed.
     """
     owed = db.get_pending_collection(connection, discogs_id)
     if owed is None:
         return False
     instance_id = owed.instance_id
     if owed.add_to_collection:
-        try:
-            copies = collection_copies(discogs_id)
-        except DiscogsError as error:
-            echo(
-                f"Warning: could not read your Discogs collection: {error}\n"
-                f"It is still to be added and graded. Run: spindle add --id {discogs_id} --resume"
-            )
-            return True
+        copies = []
+        if owed.add_started:
+            try:
+                copies = collection_copies(discogs_id)
+            except DiscogsError as error:
+                echo(
+                    f"Warning: could not read your Discogs collection: {error}\n"
+                    "It is still to be added to it and graded. "
+                    f"Run: spindle add --id {discogs_id} --resume"
+                )
+                return True
+        landed = owed.changes is not None and owed.instance_id is None
         if not copies:
+            _start_add(connection, owed)
             added = _add(discogs_id, add_to_collection, echo)
             instance_id = instance_id if instance_id is not None else added
-        owed = replace(owed, add_to_collection=False, instance_id=instance_id)
+        elif not landed:
+            echo(
+                "Warning: the import was interrupted while adding the release to your Discogs "
+                f"collection, which now holds {len(copies)} "
+                f"{'copy' if len(copies) == 1 else 'copies'} of it. They may all have been there "
+                "before, so it is not added again. Check your collection, and add it there if "
+                "the new copy is missing."
+            )
+        owed = replace(owed, add_to_collection=False, add_started=False, instance_id=instance_id)
         _keep(connection, owed)
     if owed.changes is not None:
         _save_grades(discogs_id, instance_id, json.loads(owed.changes), save=save_grades, echo=echo)
     _forget(connection, discogs_id)
     return True
+
+
+def _start_add(connection: sqlite3.Connection, owed: db.PendingCollectionRow) -> None:
+    """Record that the add is about to be sent, before it is.
+
+    Not suppressed: an add made without this record could be made a second time on resume.
+    """
+    db.upsert_pending_collection(connection, replace(owed, add_started=True))
 
 
 def _keep(connection: sqlite3.Connection, owed: db.PendingCollectionRow) -> None:

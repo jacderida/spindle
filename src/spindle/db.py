@@ -230,6 +230,7 @@ class PendingCollectionRow:
 
     discogs_id: int
     add_to_collection: bool  # the release is still to be added
+    add_started: bool = False  # the request to add it may have been sent
     instance_id: int | None = None  # the copy to grade; None for the new copy, or the only one
     changes: str | None = None  # JSON: the grades, by field, with "" meaning clear; None for none
 
@@ -276,6 +277,7 @@ def _add_pending_collection(connection: sqlite3.Connection) -> None:
         CREATE TABLE pending_collection (
             discogs_id INTEGER PRIMARY KEY,
             add_to_collection INTEGER NOT NULL,
+            add_started INTEGER NOT NULL,
             instance_id INTEGER,
             changes TEXT
         )
@@ -575,7 +577,11 @@ def get_pending_collection(
         "SELECT * FROM pending_collection WHERE discogs_id = ?",
         discogs_id,
     )
-    return replace(row, add_to_collection=bool(row.add_to_collection)) if row else None
+    if row is None:
+        return None
+    return replace(
+        row, add_to_collection=bool(row.add_to_collection), add_started=bool(row.add_started)
+    )
 
 
 def delete_pending_collection(connection: sqlite3.Connection, discogs_id: int) -> None:
