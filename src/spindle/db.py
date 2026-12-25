@@ -224,6 +224,15 @@ def _initial_schema(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+@dataclass(frozen=True, kw_only=True)
+class PendingGradesRow:
+    """Grades asked for by `add`, kept from the import until they have been written to Discogs."""
+
+    discogs_id: int
+    instance_id: int | None  # None for the only copy in the collection
+    changes: str  # JSON: the changed fields, by name, with "" meaning clear
+
+
 def _add_review_accepted_at(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE releases ADD COLUMN review_accepted_at TEXT")
 
@@ -260,6 +269,18 @@ def _add_collection_instances(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _add_pending_grades(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE pending_grades (
+            discogs_id INTEGER PRIMARY KEY,
+            instance_id INTEGER,
+            changes TEXT NOT NULL
+        )
+        """
+    )
+
+
 # Append to this list; never change a migration that has been merged. The position of a migration
 # is its schema version, stored in `PRAGMA user_version`.
 MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
@@ -268,6 +289,7 @@ MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     _add_rip_times,
     _add_accuraterip_known,
     _add_collection_instances,
+    _add_pending_grades,
 ]
 
 
@@ -532,6 +554,26 @@ def list_collection_instances(
         "SELECT * FROM collection_instances WHERE discogs_id = ? ORDER BY instance_id",
         discogs_id,
     )
+
+
+# Pending grades: kept by the import until they are written, so an interruption cannot lose them.
+
+
+def upsert_pending_grades(connection: sqlite3.Connection, row: PendingGradesRow) -> None:
+    _upsert(connection, "pending_grades", row, ("discogs_id",))
+
+
+def get_pending_grades(connection: sqlite3.Connection, discogs_id: int) -> PendingGradesRow | None:
+    return _one(
+        connection,
+        PendingGradesRow,
+        "SELECT * FROM pending_grades WHERE discogs_id = ?",
+        discogs_id,
+    )
+
+
+def delete_pending_grades(connection: sqlite3.Connection, discogs_id: int) -> None:
+    connection.execute("DELETE FROM pending_grades WHERE discogs_id = ?", (discogs_id,))
 
 
 # Timestamps

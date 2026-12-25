@@ -146,7 +146,11 @@ is several runs later. Each answer is merged into the file, so that none loses a
 Neither question is asked again once its answer is stored and a disc of the release is ripped, so
 later discs of a set and `--resume` do not repeat them; an answer left by a run that ripped nothing
 is not relied on. Grades from such a run are discarded before asking again, so a run that cannot
-grade, or grades nothing, leaves none for the import to apply. The import deletes staging, so `add` reads the file before the import starts.
+grade, or grades nothing, leaves none for the import to apply. The import deletes staging, so `add`
+reads the file before the import starts. The import keeps the grades in the `pending_grades` table,
+recorded in the same transaction as the release, until they are written or the failure is reported.
+An import interrupted after staging is deleted therefore loses nothing: `add --resume` finds the
+release imported and writes the grades kept for it.
 
 ## Duplicate check outcomes
 
@@ -258,6 +262,8 @@ SQLite at `/mnt/music/sorted/spindle.db`.
 - `collection`: a cache of the owner's Discogs collection, one row per release.
 - `collection_instances`: every copy in the collection, by Discogs instance ID, with its release,
   folder, media and sleeve grades and notes. A release owned twice has two rows.
+- `pending_grades`: grades `add` asked for, by release, kept from the import until they are written
+  to Discogs. The copy's instance ID, or null for the only copy, and the changed fields as JSON.
 
 Origin is one of `cd`, `digital`, `unknown`. New rips are `cd`. Some existing releases were bought
 as downloads, which is why origin is recorded.

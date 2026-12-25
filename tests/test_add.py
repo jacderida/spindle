@@ -555,3 +555,35 @@ def test_grades_from_a_run_that_ripped_nothing_are_not_applied(
     assert len(world.archived()) == 4
     assert web["field"].call_count == 0
     assert "Grades" not in result.output
+
+
+class Interrupted(BaseException):
+    """The process stopping, as Ctrl-C or a power cut would stop it."""
+
+
+def test_resume_writes_grades_an_interrupted_import_kept(
+    world: World, web: respx.MockRouter
+) -> None:
+    web["copies"].return_value = copies(copy_item(7, 3))
+    cache_as_owned(world)
+    # Stopped in the grade write, after the release is recorded and staging is deleted.
+    responses = iter([None, httpx.Response(204)])
+
+    def stop_once(request: httpx.Request, **matched: str) -> httpx.Response:
+        if (response := next(responses)) is None:
+            raise Interrupted
+        return response
+
+    web["field"].side_effect = stop_once
+    world.answers = ["a", "vg", "", ""]
+    with pytest.raises(Interrupted):
+        CliRunner().invoke(cli.app, ["add", "--id", str(RELEASE)])
+    assert not (world.staging / str(RELEASE)).exists()
+
+    world.events.clear()
+    result = world.add("--id", str(RELEASE), "--resume")
+    assert world.asked() == []
+    assert written(web) == [("7", "1", "Very Good (VG)")]
+    assert "Grades saved to your Discogs collection." in result.output
+    assert "Nothing to do" not in result.output
+    assert "Nothing to do: already imported" in world.add("--id", str(RELEASE), "--resume").output

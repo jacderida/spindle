@@ -281,9 +281,9 @@ def test_migration_adds_collection_instances_to_an_existing_database(
     db.upsert_collection_item(connection, db.CollectionRow(discogs_id=7, title="Old"))
     connection.close()
 
-    monkeypatch.setattr(db, "MIGRATIONS", every)
+    monkeypatch.setattr(db, "MIGRATIONS", every[:5])
     connection = db.connect(path)
-    assert pragma(connection, "user_version") == len(every) == 5
+    assert pragma(connection, "user_version") == 5
     assert db.get_collection_item(connection, 7).title == "Old"
     assert db.list_collection_instances(connection) == []
     indexes = {row["name"] for row in connection.execute("PRAGMA index_list(collection_instances)")}
@@ -341,3 +341,34 @@ def test_collection_is_replaced_atomically(connection: sqlite3.Connection) -> No
         connection, [db.CollectionRow(discogs_id=3), db.CollectionRow(discogs_id=3)]
     )
     assert [row.discogs_id for row in db.list_collection(connection)] == [3]
+
+
+def test_migration_adds_pending_grades_to_an_existing_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database at version 5 keeps its copies and gains an empty pending grades table."""
+    path = tmp_path / "spindle.db"
+    every = list(db.MIGRATIONS)
+    monkeypatch.setattr(db, "MIGRATIONS", every[:5])
+    connection = db.connect(path)
+    copy = db.CollectionInstanceRow(instance_id=1, discogs_id=7, folder_id=1)
+    db.upsert_collection_instance(connection, copy)
+    connection.close()
+
+    monkeypatch.setattr(db, "MIGRATIONS", every)
+    connection = db.connect(path)
+    assert pragma(connection, "user_version") == len(every) == 6
+    assert [row.instance_id for row in db.list_collection_instances(connection)] == [1]
+    assert db.get_pending_grades(connection, 7) is None
+    connection.close()
+
+
+def test_pending_grades(connection: sqlite3.Connection) -> None:
+    row = db.PendingGradesRow(discogs_id=7, instance_id=None, changes='{"notes": ""}')
+    db.upsert_pending_grades(connection, row)
+    assert db.get_pending_grades(connection, 7) == row
+    newer = db.PendingGradesRow(discogs_id=7, instance_id=555, changes='{"notes": ""}')
+    db.upsert_pending_grades(connection, newer)
+    assert db.get_pending_grades(connection, 7) == newer
+    db.delete_pending_grades(connection, 7)
+    assert db.get_pending_grades(connection, 7) is None

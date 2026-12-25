@@ -19,7 +19,7 @@ import json
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -94,7 +94,10 @@ def import_release(
     one, `confirm` is asked, unless `yes`, which does not add.
 
     `grades`, as `add` asked for them, are then written to the Discogs collection. They are read
-    by the caller beforehand, because they are kept in staging, which this deletes.
+    by the caller beforehand, because they are kept in staging, which this deletes. From the
+    moment the release is recorded until they are written, or the failure has been reported, they
+    are kept in the database instead, so that an interruption cannot lose them: see
+    `save_pending_grades`.
     """
     release = accepted_review(connection, discogs_id)
     if release is None or document_problems(release):
@@ -119,7 +122,11 @@ def import_release(
     cover = _File(staging / COVER_NAME, target / COVER_NAME)
     _move_all(target, [*files, cover] if cover.source.is_file() else files)
 
-    _record(connection, release, relative.as_posix())
+    pending = grades if grades is not None and grades.changes else None
+    with db.transaction(connection):
+        _record(connection, release, relative.as_posix())
+        if pending is not None:
+            _keep_grades(connection, discogs_id, pending.instance_id, pending.changes)
     _delete_staging(staging, echo)
     echo(f"Imported to {target}")
     added = _offer_collection(
@@ -130,10 +137,54 @@ def import_release(
         echo=echo,
         answer=False if yes and collection_answer is None else collection_answer,
     )
-    if grades is not None and grades.changes:
-        instance_id = added if grades.instance_id is None else grades.instance_id
-        _save_grades(discogs_id, instance_id, grades.changes, save=save_grades, echo=echo)
+    if pending is not None:
+        instance_id = pending.instance_id
+        if instance_id is None and added is not None:
+            instance_id = added
+            # So that, if interrupted now, the copy just added is still the one graded.
+            with contextlib.suppress(db.DatabaseError, sqlite3.Error):
+                _keep_grades(connection, discogs_id, instance_id, pending.changes)
+        _save_grades(discogs_id, instance_id, pending.changes, save=save_grades, echo=echo)
+        _forget_grades(connection, discogs_id)
     return target
+
+
+def save_pending_grades(
+    connection: sqlite3.Connection,
+    discogs_id: int,
+    *,
+    save_grades: SaveGrades,
+    echo: Callable[[str], None],
+) -> bool:
+    """Write grades an interrupted import kept in the database. Returns whether there were any."""
+    row = db.get_pending_grades(connection, discogs_id)
+    if row is None:
+        return False
+    changes = json.loads(row.changes)
+    _save_grades(discogs_id, row.instance_id, changes, save=save_grades, echo=echo)
+    _forget_grades(connection, discogs_id)
+    return True
+
+
+def _keep_grades(
+    connection: sqlite3.Connection,
+    discogs_id: int,
+    instance_id: int | None,
+    changes: Mapping[str, str],
+) -> None:
+    db.upsert_pending_grades(
+        connection,
+        db.PendingGradesRow(
+            discogs_id=discogs_id, instance_id=instance_id, changes=json.dumps(dict(changes))
+        ),
+    )
+
+
+def _forget_grades(connection: sqlite3.Connection, discogs_id: int) -> None:
+    # The grades have been written, or the failure reported. A row left behind only means that
+    # `add --resume` writes the same values again.
+    with contextlib.suppress(db.DatabaseError, sqlite3.Error):
+        db.delete_pending_grades(connection, discogs_id)
 
 
 def _placeholder(
@@ -390,7 +441,7 @@ def _offer_collection(
 def _save_grades(
     discogs_id: int,
     instance_id: int | None,
-    changes: dict[str, str],
+    changes: Mapping[str, str],
     *,
     save: SaveGrades,
     echo: Callable[[str], None],

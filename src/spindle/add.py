@@ -17,7 +17,13 @@ from spindle.config import Config, ConfigError
 from spindle.discogs import DiscogsError
 from spindle.encode import encode_release
 from spindle.grading import FIELD_NAMES, PendingGrades, SaveGrades, ask_grades, choose_copy
-from spindle.importer import ImportFailed, accepted_review, import_release, import_started
+from spindle.importer import (
+    ImportFailed,
+    accepted_review,
+    import_release,
+    import_started,
+    save_pending_grades,
+)
 from spindle.model import Release
 from spindle.naming import release_dir
 from spindle.review import (
@@ -302,7 +308,11 @@ def _finish(context: AddContext, discogs_id: int, *, resume: bool) -> None:
         row = db.get_release_by_discogs_id(connection, discogs_id)
         target = config.archive_dir / row.path if row and row.path else None
         if target and target.is_dir() and holds_flac(target):
-            echo(f"Nothing to do: already imported to {target}")
+            # An import interrupted after staging was deleted may have left its grades unwritten.
+            if not save_pending_grades(
+                connection, discogs_id, save_grades=context.save_grades, echo=echo
+            ):
+                echo(f"Nothing to do: already imported to {target}")
             return
         raise AddStopped(
             f"No disc of release {discogs_id} is ripped. Run: spindle add --id {discogs_id}"

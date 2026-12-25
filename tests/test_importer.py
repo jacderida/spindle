@@ -14,7 +14,7 @@ from spindle import db, importer
 from spindle.config import Config
 from spindle.discogs import DiscogsError
 from spindle.grading import GradingError, PendingGrades, UnclearCopy
-from spindle.importer import ImportFailed, import_release
+from spindle.importer import ImportFailed, import_release, save_pending_grades
 from spindle.model import Disc, Release, Track
 from spindle.staging import StagingError
 from spindle.tag import tag_release
@@ -612,4 +612,46 @@ def test_failing_to_cache_the_saved_grades_is_a_warning(harness: Harness, error:
     assert harness.output[-1] == (
         "Warning: the grades were saved to your Discogs collection, but the local cache could not "
         f"be updated: {error}. Run: spindle collection sync"
+    )
+
+
+class Interrupted(BaseException):
+    """The process stopping, as Ctrl-C or a power cut would stop it."""
+
+
+@pytest.mark.parametrize(
+    ("grades", "new_instance", "kept"),
+    [(PendingGrades(7, MEDIA), None, 7), (PendingGrades(None, MEDIA), 555, 555)],
+)
+def test_grades_survive_an_interruption_after_staging_is_deleted(
+    harness: Harness, grades: PendingGrades, new_instance: int | None, kept: int
+) -> None:
+    harness.stage()
+    harness.new_instance = new_instance
+    harness.save_error = Interrupted()
+    with pytest.raises(Interrupted):
+        harness.run(collection_answer=True, grades=grades)
+    assert not harness.staging.exists()
+    assert harness.row().path == TARGET
+
+    harness.save_error = None
+    saved = save_pending_grades(
+        harness.connection, RELEASE, save_grades=harness.save_grades, echo=harness.output.append
+    )
+    assert saved
+    assert harness.saved == [(RELEASE, kept, MEDIA)]
+    assert harness.output[-1] == "Grades saved to your Discogs collection."
+    assert db.get_pending_grades(harness.connection, RELEASE) is None
+
+
+@pytest.mark.parametrize("error", [None, DiscogsError("Discogs returned 500.")])
+def test_grades_are_forgotten_once_written_or_reported(
+    harness: Harness, error: Exception | None
+) -> None:
+    harness.stage()
+    harness.save_error = error
+    harness.run(collection_answer=False, grades=PendingGrades(7, MEDIA))
+    assert db.get_pending_grades(harness.connection, RELEASE) is None
+    assert not save_pending_grades(
+        harness.connection, RELEASE, save_grades=harness.save_grades, echo=harness.output.append
     )
