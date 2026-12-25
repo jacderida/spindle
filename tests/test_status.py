@@ -179,6 +179,26 @@ def test_no_collection_has_nothing_ungraded(root: Path) -> None:
     assert ungraded_line(status()) == "Collection items without a grade: 0"
 
 
+def test_ungraded_stays_unknown_after_grading_one_copy_before_a_sync(root: Path) -> None:
+    """`grade` caches the copy it writes, which must not make the other copies look known."""
+    with closing(db.connect(root / "spindle.db")) as connection:
+        for number in (1, 2):
+            db.upsert_collection_item(connection, db.CollectionRow(discogs_id=number, formats="CD"))
+        db.upsert_collection_instance(
+            connection,
+            db.CollectionInstanceRow(
+                instance_id=10,
+                discogs_id=1,
+                folder_id=1,
+                media_condition="Mint (M)",
+                sleeve_condition="Mint (M)",
+            ),
+        )
+    assert ungraded_line(status()) == (
+        "Collection items without a grade: unknown (run spindle collection sync)"
+    )
+
+
 def test_ungraded_is_unknown_until_the_collection_is_synced_again(root: Path) -> None:
     with closing(db.connect(root / "spindle.db")) as connection:
         db.upsert_collection_item(connection, db.CollectionRow(discogs_id=1, formats="CD"))

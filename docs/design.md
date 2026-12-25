@@ -207,7 +207,9 @@ The owner grades every CD, and later vinyl, before selling the collection.
   the scale is shown as it is.
 - **Cache**: `collection_instances` holds one row per copy with its grades and notes. `collection
   sync` replaces it along with `collection`, and `grade` updates the row of the copy it wrote. A
-  copy counts as graded only when both its media and sleeve are; notes do not count.
+  copy counts as graded only when both its media and sleeve are; notes do not count. While a
+  cached release has no cached copy, as after the migration until the next sync, the number
+  ungraded is reported as unknown.
 - **Prompts**: `grade` reads the release's copies live, since the cache may be stale, and asks which
   one when there are several. It asks for the media, the sleeve and then the notes, each showing
   the current value. Enter keeps a value and `-` clears it; an unknown code, or a sleeve-only code
