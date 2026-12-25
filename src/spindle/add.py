@@ -209,10 +209,19 @@ def _read_answers(config: Config, discogs_id: int) -> dict[str, object]:
 
 def _write_answers(config: Config, discogs_id: int, **answers: object) -> None:
     """Store answers alongside those already stored, so that no question's answer is lost."""
+    _save_answers(config, discogs_id, _read_answers(config, discogs_id) | answers)
+
+
+def _forget_answer(config: Config, discogs_id: int, key: str) -> None:
+    answers = _read_answers(config, discogs_id)
+    if answers.pop(key, None) is not None:
+        _save_answers(config, discogs_id, answers)
+
+
+def _save_answers(config: Config, discogs_id: int, answers: dict[str, object]) -> None:
     directory = release_directory(config, discogs_id)
     directory.mkdir(parents=True, exist_ok=True)
-    merged = _read_answers(config, discogs_id) | answers
-    (directory / ANSWERS_NAME).write_text(json.dumps(merged) + "\n", encoding="utf-8")
+    (directory / ANSWERS_NAME).write_text(json.dumps(answers) + "\n", encoding="utf-8")
 
 
 def _stored_answer(config: Config, discogs_id: int) -> bool | None:
@@ -258,6 +267,8 @@ def _ask_for_grades(context: AddContext, discogs_id: int) -> None:
     # As with the collection question, an answer left by a run that ripped nothing is not relied on.
     if _stored_grades(config, discogs_id) is not None and _completed_discs(config, discogs_id):
         return
+    # Nor is it kept: if this run grades nothing, the import must not apply it.
+    _forget_answer(config, discogs_id, "grades")
     try:
         copies = context.collection_copies(discogs_id)
     except DiscogsError:

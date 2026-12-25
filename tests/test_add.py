@@ -531,3 +531,27 @@ def test_exactly_one_identifier(args: list[str]) -> None:
     result = CliRunner().invoke(cli.app, ["add", *args])
     assert result.exit_code == 2
     assert "exactly one" in result.output
+
+
+@pytest.mark.parametrize(
+    ("first_read", "confirms"),
+    [(httpx.Response(403), [True]), (httpx.Response(404), [False])],
+    ids=["unreadable", "not-wanted"],
+)
+def test_grades_from_a_run_that_ripped_nothing_are_not_applied(
+    world: World, web: respx.MockRouter, first_read: httpx.Response, confirms: list[bool]
+) -> None:
+    # A run that asked for grades and then ripped nothing left them behind. This run cannot grade:
+    # the collection is unreadable, or the release is not owned and not wanted in it.
+    stale = {"grades": {"instance_id": 7, "changes": {"media_condition": "Poor (P)"}}}
+    staging = world.staging / str(RELEASE)
+    staging.mkdir(parents=True)
+    (staging / "add.json").write_text(json.dumps(stale))
+    # By the import, copy 7 can be read, so stale grades would be written to it.
+    web["copies"].side_effect = [first_read, copies(copy_item(7, 3))]
+    world.answers = ["a"]
+    world.confirms = confirms
+    result = world.add()
+    assert len(world.archived()) == 4
+    assert web["field"].call_count == 0
+    assert "Grades" not in result.output
