@@ -206,7 +206,8 @@ The owner grades every CD, and later vinyl, before selling the collection.
   The full Discogs value is what is stored. The short code is what is shown; a stored value not on
   the scale is shown as it is.
 - **Cache**: `collection_instances` holds one row per copy with its grades and notes. `collection
-  sync` replaces it along with `collection`, and `grade` updates the row of the copy it wrote. A
+  sync` replaces it along with `collection`, and `grade` updates the row of the copy it wrote, and caches the release's other copies as it
+  read them, so that a release's copies are cached all together or not at all. A
   copy counts as graded only when both its media and sleeve are; notes do not count. While a
   cached release has no cached copy, as after the migration until the next sync, the number
   ungraded is reported as unknown.

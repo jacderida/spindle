@@ -182,9 +182,9 @@ def _ungraded(connection: sqlite3.Connection, listed: bool) -> list[str]:
     """Copies in the collection without both a media and a sleeve grade. Notes do not count."""
     copies = db.list_collection_instances(connection)
     items = {item.discogs_id: item for item in db.list_collection(connection)}
-    # A sync writes every copy of every release, so a cached release without a cached copy means
-    # the copies are not all known: the database was migrated, and perhaps a copy graded, but the
-    # collection has not been synced since.
+    # A sync caches every copy of every release, and `grade` every copy of the release it grades,
+    # so a cached release without a cached copy means the copies are not all known: the database
+    # was migrated, and perhaps a release graded, but the collection has not been synced since.
     synced = {copy.discogs_id for copy in copies}
     if any(discogs_id not in synced for discogs_id in items):
         return ["Collection items without a grade: unknown (run spindle collection sync)"]

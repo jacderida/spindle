@@ -6,7 +6,7 @@ Condition` and `Notes` fields of each copy, and that is the source of truth. The
 """
 
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 
 from spindle import db
@@ -182,8 +182,14 @@ def save_grades(
     copy: db.CollectionInstanceRow,
     changes: Mapping[str, str],
     ids: Mapping[str, int],
+    *,
+    others: Iterable[db.CollectionInstanceRow] = (),
 ) -> None:
     """Write the changed fields of one copy to Discogs, then update its row in the cache.
+
+    `others` are the release's other copies, as just read from Discogs. They are cached in the
+    same transaction, because the cache holds every copy of a release or none of them: that is how
+    `spindle status` tells a cache that is complete from one never synced.
 
     Each field is one request, so a failure part way leaves the earlier fields written on Discogs
     and the cache as it was. The next `collection sync` brings the cache up to date.
@@ -192,8 +198,10 @@ def save_grades(
         client.set_collection_field(
             copy.folder_id, copy.discogs_id, copy.instance_id, ids[key], value
         )
-    row = replace(copy, **changes, synced_at=None)
-    db.upsert_collection_instance(connection, row)
+    with db.transaction(connection):
+        db.upsert_collection_instance(connection, replace(copy, **changes, synced_at=None))
+        for other in others:
+            db.upsert_collection_instance(connection, replace(other, synced_at=None))
 
 
 def grade_release(
@@ -212,7 +220,8 @@ def grade_release(
     if not items:
         raise GradingError(f"Release {discogs_id} is not in your Discogs collection.")
     ids = field_ids(client.collection_fields())
-    copy = choose_copy([instance_row(item, ids) for item in items], ask, echo)
+    rows = [instance_row(item, ids) for item in items]
+    copy = choose_copy(rows, ask, echo)
     changes = ask_grades(
         ask,
         echo,
@@ -222,5 +231,6 @@ def grade_release(
     )
     if not changes:
         return False
-    save_grades(client, connection, copy, changes, ids)
+    others = [row for row in rows if row.instance_id != copy.instance_id]
+    save_grades(client, connection, copy, changes, ids, others=others)
     return True

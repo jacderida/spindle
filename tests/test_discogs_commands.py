@@ -32,7 +32,11 @@ def fixture(name: str) -> dict:
 def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "spindle.db"
     config = tmp_path / "config.toml"
-    config.write_text(f'database = "{path}"\n')
+    # Every path is in the temporary directory, since `status` reads the archive and staging.
+    config.write_text(
+        f'database = "{path}"\narchive_dir = "{tmp_path / "archive"}"\n'
+        f'staging_dir = "{tmp_path / "staging"}"\ndevice = "{tmp_path / "no-drive"}"\n'
+    )
     monkeypatch.setenv("SPINDLE_CONFIG", str(config))
     monkeypatch.setenv("DISCOGS_TOKEN", "secret-token")
     return path
@@ -294,12 +298,40 @@ def test_grade_one_of_two_copies(database: Path, api: respx.MockRouter) -> None:
     assert "Sleeve condition [Generic]" in result.output
     assert first.call_count == 0
     assert posted(second) == [{"value": "Near Mint (NM or M-)"}]
-    (cached,) = copies(database)
-    assert (cached.instance_id, cached.media_condition, cached.sleeve_condition) == (
+    # The other copy is cached as Discogs gave it, so the cache holds both or neither.
+    other, graded = copies(database)
+    assert (other.instance_id, other.media_condition, other.sleeve_condition) == (
+        7,
+        "Mint (M)",
+        None,
+    )
+    assert (graded.instance_id, graded.media_condition, graded.sleeve_condition) == (
         8,
         "Near Mint (NM or M-)",
         "Generic",
     )
+
+
+def test_grading_one_copy_before_a_sync_leaves_the_other_ungraded(
+    database: Path, api: respx.MockRouter
+) -> None:
+    """A database migrated but not synced, holding a release owned twice."""
+    with closing(db.connect(database)) as connection:
+        db.upsert_collection_item(
+            connection, db.CollectionRow(discogs_id=42, artist="A", title="T", formats="Vinyl")
+        )
+    owned(api, copy_item(7, 3), copy_item(8, 5, f1="Poor (P)"))
+    field_route(api, 3, 7, 1)
+    field_route(api, 3, 7, 2)
+
+    result = runner.invoke(app, ["grade", "42"], input="1\nvg\nvg\n\n")
+    assert result.exit_code == 0, result.output
+
+    result = runner.invoke(app, ["status", "--ungraded"])
+    assert result.exit_code == 0, result.output
+    assert (
+        "Collection items without a grade: 1 (Vinyl: 1)\n  42  [none] A - T  media: P, sleeve: -\n"
+    ) in result.output
 
 
 def test_grade_with_nothing_changed(database: Path, api: respx.MockRouter) -> None:
