@@ -1,12 +1,24 @@
 """The grading scale and the questions `grade` asks, with scripted answers."""
 
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
 from spindle import db
-from spindle.discogs import DiscogsError
-from spindle.grading import ask_grades, choose_copy, field_ids, find_grade, short_code
+from spindle.discogs import DiscogsError, Json
+from spindle.grading import (
+    GradingError,
+    UnclearCopy,
+    ask_grades,
+    choose_copy,
+    field_ids,
+    find_grade,
+    short_code,
+    write_grades,
+)
 
 
 class Script:
@@ -136,3 +148,75 @@ def test_several_copies_are_listed_and_picked_by_number() -> None:
         "  2  folder 5  media: -, sleeve: Not Graded",
     ]
     assert script.prompts == ["Copy [1-2]"] * 3
+
+
+FIELDS = [
+    {"id": 1, "name": "Media Condition"},
+    {"id": 2, "name": "Sleeve Condition"},
+    {"id": 3, "name": "Notes"},
+]
+
+
+class FakeClient:
+    """The collection calls of `DiscogsClient`, over a fixed list of copies of release 42."""
+
+    def __init__(self, *copies: tuple[int, int]) -> None:
+        self.copies = [
+            {"id": 42, "instance_id": instance_id, "folder_id": folder_id, "notes": []}
+            for instance_id, folder_id in copies
+        ]
+        self.written: list[tuple[int, int, int, int, str]] = []
+
+    def collection_copies(self, release_id: int) -> list[Json]:
+        return self.copies
+
+    def collection_fields(self) -> list[Json]:
+        return FIELDS
+
+    def set_collection_field(
+        self, folder_id: int, release_id: int, instance_id: int, field_id: int, value: str
+    ) -> None:
+        self.written.append((folder_id, release_id, instance_id, field_id, value))
+
+
+@pytest.fixture
+def connection(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    with closing(db.connect(tmp_path / "spindle.db")) as connection:
+        yield connection
+
+
+MEDIA = {"media_condition": "Good (G)"}
+
+
+def test_write_grades_to_the_copy_named(connection: sqlite3.Connection) -> None:
+    client = FakeClient((7, 3), (8, 5))
+    write_grades(client, connection, 42, 8, MEDIA)
+    assert client.written == [(5, 42, 8, 1, "Good (G)")]
+    # Both copies are cached, as `grade` leaves them.
+    cached = {
+        row.instance_id: row.media_condition for row in db.list_collection_instances(connection)
+    }
+    assert cached == {7: None, 8: "Good (G)"}
+
+
+def test_write_grades_without_an_instance_to_the_only_copy(connection: sqlite3.Connection) -> None:
+    client = FakeClient((7, 3))
+    write_grades(client, connection, 42, None, MEDIA)
+    assert client.written == [(3, 42, 7, 1, "Good (G)")]
+
+
+@pytest.mark.parametrize("copies", [[], [(7, 3), (8, 5)]])
+def test_write_grades_without_an_instance_needs_exactly_one_copy(
+    connection: sqlite3.Connection, copies: list[tuple[int, int]]
+) -> None:
+    client = FakeClient(*copies)
+    with pytest.raises(UnclearCopy):
+        write_grades(client, connection, 42, None, MEDIA)
+    assert client.written == []
+
+
+def test_write_grades_to_a_copy_no_longer_there(connection: sqlite3.Connection) -> None:
+    client = FakeClient((7, 3))
+    with pytest.raises(GradingError, match="Copy 9 of release 42 is not in your Discogs"):
+        write_grades(client, connection, 42, 9, MEDIA)
+    assert client.written == []

@@ -25,6 +25,11 @@ RELEASE = 123
 JPEG = b"\xff\xd8\xff\xe0 not really a picture"
 COVER_URL = "https://i.discogs.com/cover.jpg"
 COLLECTION_URL = f"{BASE_URL}/users/owner/collection/folders/1/releases/{RELEASE}"
+COPIES_URL = f"{BASE_URL}/users/owner/collection/releases/{RELEASE}"
+FIELDS_URL = f"{BASE_URL}/users/owner/collection/fields"
+FIELD_URL = r"/instances/(?P<instance>\d+)/fields/(?P<field>\d+)$"
+FIXTURES = Path(__file__).parent / "fixtures" / "discogs"
+ENTER = ["", "", ""]  # through the three grading prompts, changing nothing
 TARGET = "Label/[L 1] Artist - Title (2000)"
 
 
@@ -123,13 +128,18 @@ def web() -> Iterator[respx.MockRouter]:
         router.get(f"{BASE_URL}/releases/{RELEASE}").respond(json=release_json("1", "2", "3"))
         router.get(f"{BASE_URL}/oauth/identity").respond(json={"username": "owner"})
         router.post(COLLECTION_URL, name="collect").respond(201, json={})
+        router.get(COPIES_URL, name="copies").respond(404)  # not in the collection
+        router.get(FIELDS_URL).respond(
+            json=json.loads((FIXTURES / "collection_fields.json").read_text())
+        )
+        router.post(url__regex=FIELD_URL, name="field").respond(204)
         router.get(COVER_URL, name="cover").respond(content=JPEG)
         router.get(url__startswith=accuraterip.BASE_URL, name="accuraterip").respond(404)
         yield router
 
 
 def test_single_disc(world: World, web: respx.MockRouter) -> None:
-    world.answers = ["a"]
+    world.answers = ["a", *ENTER]
     world.confirms = [True]
     result = world.add()
 
@@ -144,11 +154,15 @@ def test_single_disc(world: World, web: respx.MockRouter) -> None:
     # before them.
     first_rip = world.events.index("rip")
     questions = world.asked()
-    assert len(questions) == 2
+    assert len(questions) == 5
     assert questions == [e for e in world.events[:first_rip] if e != "query"]
     assert "Add it" in questions[1]
+    assert "Media condition [-]" in questions[2]
     assert world.events[-1] == "eject"
     assert web["collect"].call_count == 1
+    # Enter through every grade leaves the collection alone.
+    assert web["field"].call_count == 0
+    assert "Grades" not in result.output
     assert web["accuraterip"].call_count == 1
     assert list(world.staging.iterdir()) == []
     with closing(db.connect(world.database)) as connection:
@@ -176,7 +190,7 @@ def test_track_count_mismatch_is_edited_before_ripping(world: World, web: respx.
 def test_two_discs(world: World, web: respx.MockRouter) -> None:
     web.get(f"{BASE_URL}/releases/{RELEASE}").respond(json=release_json("1-1", "1-2", "2-1", "2-2"))
     world.drive.tracks = 2
-    world.answers = ["a"]
+    world.answers = ["a", *ENTER]
     world.confirms = [True]
     first = world.add()
     assert f"spindle add --id {RELEASE} --disc 2" in first.output
@@ -207,11 +221,12 @@ def test_two_discs(world: World, web: respx.MockRouter) -> None:
         f"{TARGET}/CD2/02 - Song 2-2.flac",
     ]
     assert web["collect"].call_count == 1  # the answer given with disc 1
+    assert web["field"].call_count == 0  # Enter through every grade
 
 
 def test_resume_after_a_failure_in_tag(world: World, web: respx.MockRouter) -> None:
     web["cover"].side_effect = [httpx.Response(404), httpx.Response(200, content=JPEG)]
-    world.answers = ["a"]
+    world.answers = ["a", *ENTER]
     world.confirms = [True]
     failed = world.add(code=1)
     assert f"spindle add --id {RELEASE} --resume" in failed.output
@@ -328,14 +343,187 @@ def test_search_result_must_be_chosen(
     assert len(world.archived()) == 4
 
 
-def test_the_collection_answer_is_kept_in_staging(world: World, web: respx.MockRouter) -> None:
+def test_the_answers_are_kept_in_staging(world: World, web: respx.MockRouter) -> None:
     web.get(f"{BASE_URL}/releases/{RELEASE}").respond(json=release_json("1-1", "1-2", "2-1", "2-2"))
     world.drive.tracks = 2
-    world.answers = ["a"]
+    world.answers = ["a", "vg+", "", ""]
     world.confirms = [True]
     world.add()
     stored = world.staging / str(RELEASE) / "add.json"
-    assert json.loads(stored.read_text()) == {"add_to_collection": True}
+    # Each question's answer is stored without losing the other's. Not yet owned, the copy to
+    # grade is the one the import adds.
+    assert json.loads(stored.read_text()) == {
+        "add_to_collection": True,
+        "grades": {"instance_id": None, "changes": {"media_condition": "Very Good Plus (VG+)"}},
+    }
+
+
+def test_enter_through_the_grades_stores_no_changes(world: World, web: respx.MockRouter) -> None:
+    web.get(f"{BASE_URL}/releases/{RELEASE}").respond(json=release_json("1-1", "1-2", "2-1", "2-2"))
+    world.drive.tracks = 2
+    world.answers = ["a", *ENTER]
+    world.confirms = [True]
+    world.add()
+    stored = world.staging / str(RELEASE) / "add.json"
+    assert json.loads(stored.read_text()) == {
+        "add_to_collection": True,
+        "grades": {"instance_id": None, "changes": {}},
+    }
+
+
+def copy_item(instance_id: int, folder_id: int, **notes: str) -> dict:
+    """One copy of the release as Discogs lists it. `notes` maps a field ID, as `f1`, to a value."""
+    return {
+        "id": RELEASE,
+        "instance_id": instance_id,
+        "folder_id": folder_id,
+        "notes": [{"field_id": int(key[1:]), "value": value} for key, value in notes.items()],
+    }
+
+
+def copies(*items: dict) -> httpx.Response:
+    return httpx.Response(
+        200, json={"pagination": {"page": 1, "pages": 1}, "releases": list(items)}
+    )
+
+
+def cache_as_owned(world: World) -> None:
+    with closing(db.connect(world.database)) as connection:
+        db.upsert_collection_item(connection, db.CollectionRow(discogs_id=RELEASE))
+
+
+def written(web: respx.MockRouter) -> list[tuple[str, str, str]]:
+    """Each field written: the instance, the field and the value."""
+    return [
+        (*call.request.url.path.split("/")[-3::2], json.loads(call.request.content)["value"])
+        for call in web["field"].calls
+    ]
+
+
+def test_one_copy_of_a_set_is_graded_from_its_values(world: World, web: respx.MockRouter) -> None:
+    web.get(f"{BASE_URL}/releases/{RELEASE}").respond(json=release_json("1-1", "1-2", "2-1", "2-2"))
+    web["copies"].side_effect = None
+    web["copies"].return_value = copies(copy_item(7, 3, f1="Good (G)", f3="Cracked case"))
+    cache_as_owned(world)
+    world.drive.tracks = 2
+    world.answers = ["a", "vg+", "nm", ""]
+    world.add()
+    assert any("Media condition [G]" in question for question in world.asked())
+    assert world.events.index("ask: Notes [Cracked case] (Enter keeps, - clears)") < (
+        world.events.index("rip")
+    )
+    stored = world.staging / str(RELEASE) / "add.json"
+    assert json.loads(stored.read_text()) == {
+        "grades": {
+            "instance_id": 7,
+            "changes": {
+                "media_condition": "Very Good Plus (VG+)",
+                "sleeve_condition": "Near Mint (NM or M-)",
+            },
+        }
+    }
+    assert web["field"].call_count == 0  # not until the import
+
+    # Disc 2 does not ask again, and its import writes what disc 1 was given.
+    world.events.clear()
+    second = world.add("--id", str(RELEASE), "--disc", "2")
+    assert world.asked() == []
+    assert written(web) == [
+        ("7", "1", "Very Good Plus (VG+)"),
+        ("7", "2", "Near Mint (NM or M-)"),
+    ]
+    assert "Grades saved to your Discogs collection." in second.output
+
+
+def test_one_of_two_copies_is_picked(world: World, web: respx.MockRouter) -> None:
+    web["copies"].return_value = copies(copy_item(7, 3), copy_item(8, 5, f2="Generic"))
+    cache_as_owned(world)
+    world.answers = ["a", "2", "g", "", ""]
+    result = world.add()
+    assert "You have more than one copy of this release:" in result.output
+    assert "ask: Copy [1-2]" in world.asked()
+    assert any("Sleeve condition [Generic]" in question for question in world.asked())
+    assert written(web) == [("8", "1", "Good (G)")]
+
+
+def test_the_new_copy_is_graded_once_it_is_added(world: World, web: respx.MockRouter) -> None:
+    web["collect"].respond(201, json={"instance_id": 555})
+    # Not owned when `add` asks; one copy, the new one, by the time the grades are written.
+    web["copies"].side_effect = [httpx.Response(404), copies(copy_item(555, 1))]
+    world.answers = ["a", "nm", "", "Small scratch"]
+    world.confirms = [True]
+    result = world.add()
+    assert "Grading the new copy, which the import adds to your Discogs collection." in (
+        result.output
+    )
+    assert web["collect"].call_count == 1
+    assert written(web) == [("555", "1", "Near Mint (NM or M-)"), ("555", "3", "Small scratch")]
+    assert result.output.index("Added to your Discogs collection.") < result.output.index(
+        "Grades saved to your Discogs collection."
+    )
+
+
+def test_not_wanted_in_the_collection_is_not_graded(world: World, web: respx.MockRouter) -> None:
+    world.answers = ["a"]
+    world.confirms = [False]
+    result = world.add()
+    assert "Not in your Discogs collection, so it cannot be graded." in result.output
+    assert len(world.asked()) == 2
+    assert web["field"].call_count == 0
+    assert len(world.archived()) == 4
+
+
+def test_a_collection_read_failure_does_not_stop_the_rip(
+    world: World, web: respx.MockRouter
+) -> None:
+    web["copies"].respond(403)
+    world.answers = ["a"]
+    world.confirms = [True]
+    result = world.add()
+    assert (
+        "Warning: could not read your Discogs collection, so it is not graded now. "
+        f"Grade it later with: spindle grade {RELEASE}"
+    ) in result.output
+    assert len(world.asked()) == 2
+    assert "rip" in world.events
+    assert len(world.archived()) == 4
+    assert web["field"].call_count == 0
+
+
+def test_resume_offers_the_grades_when_none_are_stored(world: World, web: respx.MockRouter) -> None:
+    rip = CliRunner().invoke(cli.app, ["rip", str(RELEASE)])
+    assert rip.exit_code == 0, rip.output
+    web["copies"].return_value = copies(copy_item(7, 3))
+    cache_as_owned(world)
+    world.events.clear()
+    world.answers = ["a", "vg", "", ""]
+    world.add("--id", str(RELEASE), "--resume")
+    assert world.events.index("flac") > world.events.index(world.asked()[-1])
+    assert written(web) == [("7", "1", "Very Good (VG)")]
+
+
+def test_grades_survive_an_interrupted_import(
+    world: World, web: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = db.upsert_release
+
+    def fail_when_recording(connection, row):
+        if row.path is not None:
+            raise OSError("database went away")
+        return record(connection, row)
+
+    web["copies"].return_value = copies(copy_item(7, 3))
+    cache_as_owned(world)
+    monkeypatch.setattr(db, "upsert_release", fail_when_recording)
+    world.answers = ["a", "vg", "", ""]
+    world.add(code=1)
+    assert web["field"].call_count == 0
+    monkeypatch.setattr(db, "upsert_release", record)
+    world.events.clear()
+    result = world.add("--id", str(RELEASE), "--resume")
+    assert world.asked() == []
+    assert written(web) == [("7", "1", "Very Good (VG)")]
+    assert "Grades saved to your Discogs collection." in result.output
 
 
 @pytest.mark.parametrize("args", [[], ["--id", "1", "--catno", "L 1"]])

@@ -30,6 +30,7 @@ from spindle.archive import COVER_NAME
 from spindle.check import holds_flac
 from spindle.config import Config
 from spindle.discogs import DiscogsError
+from spindle.grading import GradingError, PendingGrades, SaveGrades, UnclearCopy
 from spindle.model import Release
 from spindle.naming import NO_LABEL, clean_catno, release_dir, track_filename, track_path
 from spindle.review import document_problems, saved_review
@@ -79,16 +80,21 @@ def import_release(
     discogs_id: int,
     *,
     add_to_collection: Callable[[int], int | None],
+    save_grades: SaveGrades,
     confirm: Callable[[str], bool],
     echo: Callable[[str], None],
     force: bool = False,
     yes: bool = False,
     collection_answer: bool | None = None,
+    grades: PendingGrades | None = None,
 ) -> Path:
     """Move the release into the archive, record it and delete its staging directory.
 
     If it is not in the cached collection, `collection_answer` says whether to add it. Without
     one, `confirm` is asked, unless `yes`, which does not add.
+
+    `grades`, as `add` asked for them, are then written to the Discogs collection. They are read
+    by the caller beforehand, because they are kept in staging, which this deletes.
     """
     release = accepted_review(connection, discogs_id)
     if release is None or document_problems(release):
@@ -116,7 +122,7 @@ def import_release(
     _record(connection, release, relative.as_posix())
     _delete_staging(staging, echo)
     echo(f"Imported to {target}")
-    _offer_collection(
+    added = _offer_collection(
         connection,
         discogs_id,
         add_to_collection=add_to_collection,
@@ -124,6 +130,9 @@ def import_release(
         echo=echo,
         answer=False if yes and collection_answer is None else collection_answer,
     )
+    if grades is not None and grades.changes:
+        instance_id = added if grades.instance_id is None else grades.instance_id
+        _save_grades(discogs_id, instance_id, grades.changes, save=save_grades, echo=echo)
     return target
 
 
@@ -361,16 +370,46 @@ def _offer_collection(
     confirm: Callable[[str], bool],
     echo: Callable[[str], None],
     answer: bool | None,
-) -> None:
+) -> int | None:
+    """Add the release to the collection if wanted. Returns the new copy's instance ID, if known."""
     if db.get_collection_item(connection, discogs_id) is not None:
-        return
+        return None
     if answer is None:
         answer = confirm("It is not in your Discogs collection. Add it?")
     if not answer:
-        return
+        return None
     try:
-        add_to_collection(discogs_id)
+        instance_id = add_to_collection(discogs_id)
     except DiscogsError as error:
         echo(f"Warning: could not add it to your Discogs collection: {error}")
+        return None
+    echo("Added to your Discogs collection.")
+    return instance_id
+
+
+def _save_grades(
+    discogs_id: int,
+    instance_id: int | None,
+    changes: dict[str, str],
+    *,
+    save: SaveGrades,
+    echo: Callable[[str], None],
+) -> None:
+    """Write the grades. The import has already succeeded, so a failure only earns a warning.
+
+    Without an instance ID, the only copy in the collection is graded.
+    """
+    try:
+        save(discogs_id, instance_id, changes)
+    except UnclearCopy:
+        echo(
+            "Warning: the grades were not saved, because it is not clear which copy in your "
+            f"Discogs collection to grade. Run: spindle grade {discogs_id}"
+        )
+    except (DiscogsError, GradingError) as error:
+        echo(
+            f"Warning: could not save the grades to Discogs: {str(error).rstrip('.')}. "
+            f"Run: spindle grade {discogs_id}"
+        )
     else:
-        echo("Added to your Discogs collection.")
+        echo("Grades saved to your Discogs collection.")

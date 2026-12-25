@@ -121,12 +121,31 @@ accepted review is never second-guessed: a year corrected by hand always wins.
 7. **Tag**: tags, embedded cover, `cover.jpg`, using the accepted review.
 8. **Import**: move into the archive, record in the database, delete the WAVs, eject.
 
-In `add`, every question is asked before ripping starts, so the rest runs unattended. The
-standalone `tag` command runs the review itself when no accepted one exists.
+In `add`, every question is asked before ripping starts, so the rest runs unattended. That
+includes the condition grades, asked once per release while the CD is in hand (see Grading), after
+the question about adding it to the collection. They are written to the Discogs collection at
+import, because a release not yet in the collection has no copy to grade until the import adds it.
+The standalone `tag` command runs the review itself when no accepted one exists.
 
 Staging lives at `<staging_dir>/<discogs-id>/CD<n>/`, always with a `CD<n>` level, even for single
 discs. It is on the same filesystem as the archive. A multi-disc set waits there until every disc
 is ripped.
+
+`add` keeps its answers in `<staging_dir>/<discogs-id>/add.json` until the import, which for a set
+is several runs later. Each answer is merged into the file, so that none loses another:
+
+```json
+{"add_to_collection": true, "grades": {"instance_id": 123456, "changes": {"media_condition": "Very Good Plus (VG+)"}}}
+```
+
+- `add_to_collection` is the answer to adding a release not in the cached collection.
+- `grades.instance_id` is the copy chosen to grade, or `null` for the copy the import adds.
+- `grades.changes` is only the fields changed, `""` meaning clear. It is stored even when empty, so
+  that the grades are not asked for again.
+
+Neither question is asked again once its answer is stored and a disc of the release is ripped, so
+later discs of a set and `--resume` do not repeat them; an answer left by a run that ripped nothing
+is not relied on. The import deletes staging, so `add` reads the file before the import starts.
 
 ## Duplicate check outcomes
 
@@ -215,6 +234,14 @@ The owner grades every CD, and later vinyl, before selling the collection.
   one when there are several. It asks for the media, the sleeve and then the notes, each showing
   the current value. Enter keeps a value and `-` clears it; an unknown code, or a sleeve-only code
   for the media, is asked again. Only the fields that changed are written, one request each.
+- **In `add`**: the same prompts, before the rip. The copies are read live: with one or more, the
+  chosen copy is graded from its current values; with none, the new copy is graded from empty
+  values if the answer was to add it, and nothing is asked otherwise. A collection that cannot be
+  read is warned about, and the rip goes on. At import, after any add to the collection, the
+  changes are written to the chosen copy, or to the copy just added. When the new copy's instance
+  is not known, the only copy in the collection is graded; with none or several, nothing is
+  written. A failure to write is a warning naming `spindle grade <id>`, never a failed import. The
+  standalone `import` grades nothing.
 
 ## Database
 

@@ -3,7 +3,7 @@
 import errno
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing
 from pathlib import Path
 
@@ -13,6 +13,7 @@ from conftest import MakeFlac
 from spindle import db, importer
 from spindle.config import Config
 from spindle.discogs import DiscogsError
+from spindle.grading import GradingError, PendingGrades, UnclearCopy
 from spindle.importer import ImportFailed, import_release
 from spindle.model import Disc, Release, Track
 from spindle.staging import StagingError
@@ -59,6 +60,9 @@ class Harness:
         self.questions: list[str] = []
         self.answer = False
         self.added: list[int] = []
+        self.new_instance: int | None = None  # what adding to the collection returns
+        self.saved: list[tuple[int, int | None, dict[str, str]]] = []
+        self.save_error: Exception | None = None
         self.output: list[str] = []
 
     def wavs(self, disc: int, count: int) -> Path:
@@ -91,12 +95,24 @@ class Harness:
         self.questions.append(question)
         return self.answer
 
+    def add_to_collection(self, release_id: int) -> int | None:
+        self.added.append(release_id)
+        return self.new_instance
+
+    def save_grades(
+        self, release_id: int, instance_id: int | None, changes: Mapping[str, str]
+    ) -> None:
+        if self.save_error is not None:
+            raise self.save_error
+        self.saved.append((release_id, instance_id, dict(changes)))
+
     def run(self, **options: object) -> Path:
         return import_release(
             self.config,
             self.connection,
             RELEASE,
-            add_to_collection=self.added.append,
+            add_to_collection=self.add_to_collection,
+            save_grades=self.save_grades,
             confirm=self.confirm,
             echo=self.output.append,
             **options,
@@ -495,6 +511,7 @@ def test_failing_to_add_to_the_collection_is_a_warning(harness: Harness) -> None
         harness.connection,
         RELEASE,
         add_to_collection=refuse,
+        save_grades=harness.save_grades,
         confirm=lambda question: True,
         echo=harness.output.append,
     )
@@ -511,3 +528,73 @@ def test_a_row_with_rip_results_keeps_them(harness: Harness) -> None:
     kept = db.get_release_by_discogs_id(harness.connection, 7)
     assert (kept.path, kept.state) == (None, "staging")
     assert harness.row().path == TARGET
+
+
+MEDIA = {"media_condition": "Very Good Plus (VG+)"}
+
+
+@pytest.mark.parametrize("options", [{}, {"yes": True}])
+def test_stored_grades_are_saved_to_the_copy_named(harness: Harness, options: dict) -> None:
+    harness.stage()
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=RELEASE))
+    harness.run(grades=PendingGrades(7, MEDIA), **options)
+    assert harness.saved == [(RELEASE, 7, MEDIA)]
+    assert harness.output[-1] == "Grades saved to your Discogs collection."
+
+
+def test_grades_for_the_new_copy_go_to_the_instance_just_added(harness: Harness) -> None:
+    harness.stage()
+    harness.new_instance = 555
+    harness.run(collection_answer=True, grades=PendingGrades(None, MEDIA))
+    assert harness.added == [RELEASE]
+    assert harness.saved == [(RELEASE, 555, MEDIA)]
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_grades_for_the_new_copy_without_a_new_instance_go_to_the_only_copy(
+    harness: Harness, answer: bool
+) -> None:
+    # Either the add was declined, or Discogs did not say which instance it made. The saver then
+    # grades the only copy, if there is exactly one.
+    harness.stage()
+    harness.run(collection_answer=answer, grades=PendingGrades(None, MEDIA))
+    assert harness.saved == [(RELEASE, None, MEDIA)]
+
+
+def test_an_unclear_copy_is_a_warning(harness: Harness) -> None:
+    harness.stage()
+    harness.save_error = UnclearCopy("two copies")
+    target = harness.run(collection_answer=False, grades=PendingGrades(None, MEDIA))
+    assert target == harness.target
+    assert harness.output[-1] == (
+        "Warning: the grades were not saved, because it is not clear which copy in your Discogs "
+        f"collection to grade. Run: spindle grade {RELEASE}"
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DiscogsError("Discogs returned 500 for api.discogs.com/somewhere."),
+        GradingError("Copy 7 of release 12345 is not in your Discogs collection."),
+    ],
+)
+def test_failing_to_save_the_grades_is_a_warning(harness: Harness, error: Exception) -> None:
+    harness.stage()
+    harness.save_error = error
+    target = harness.run(collection_answer=False, grades=PendingGrades(7, MEDIA))
+    assert target == harness.target
+    assert harness.row().path == TARGET
+    assert not harness.staging.exists()
+    message = str(error).rstrip(".")
+    assert harness.output[-1] == (
+        f"Warning: could not save the grades to Discogs: {message}. Run: spindle grade {RELEASE}"
+    )
+
+
+@pytest.mark.parametrize("grades", [None, PendingGrades(7, {}), PendingGrades(None, {})])
+def test_nothing_is_saved_without_changes(harness: Harness, grades: PendingGrades | None) -> None:
+    harness.stage()
+    harness.run(collection_answer=False, grades=grades)
+    assert harness.saved == []
+    assert not harness.said("Grades")
