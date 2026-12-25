@@ -35,6 +35,7 @@ def test_migrates_an_empty_file(tmp_path: Path) -> None:
         ("discs", db.DiscRow),
         ("tracks", db.TrackRow),
         ("collection", db.CollectionRow),
+        ("collection_instances", db.CollectionInstanceRow),
     ]:
         assert columns(connection, table) == set(row.__dataclass_fields__)
     connection.close()
@@ -266,6 +267,62 @@ def test_discs_and_tracks(connection: sqlite3.Connection) -> None:
     assert verified.id == track.id
     assert verified.crc32_pass1 == 0xFFFFFFFF
     assert db.list_tracks(connection, disc.id) == [verified]
+
+
+def test_migration_adds_collection_instances_to_an_existing_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database at version 4 keeps its collection and gains an empty copy table."""
+    path = tmp_path / "spindle.db"
+    every = list(db.MIGRATIONS)
+    monkeypatch.setattr(db, "MIGRATIONS", every[:4])
+    connection = db.connect(path)
+    assert pragma(connection, "user_version") == 4
+    db.upsert_collection_item(connection, db.CollectionRow(discogs_id=7, title="Old"))
+    connection.close()
+
+    monkeypatch.setattr(db, "MIGRATIONS", every)
+    connection = db.connect(path)
+    assert pragma(connection, "user_version") == len(every) == 5
+    assert db.get_collection_item(connection, 7).title == "Old"
+    assert db.list_collection_instances(connection) == []
+    indexes = {row["name"] for row in connection.execute("PRAGMA index_list(collection_instances)")}
+    assert "collection_instances_discogs_id" in indexes
+    connection.close()
+
+
+def test_collection_instances(connection: sqlite3.Connection) -> None:
+    db.replace_collection_instances(
+        connection,
+        [
+            db.CollectionInstanceRow(
+                instance_id=21, discogs_id=2, folder_id=1, media_condition="Mint (M)"
+            ),
+            db.CollectionInstanceRow(
+                instance_id=20, discogs_id=2, folder_id=5, sleeve_condition="", notes=""
+            ),
+            db.CollectionInstanceRow(instance_id=10, discogs_id=1, folder_id=1),
+        ],
+    )
+    assert [row.instance_id for row in db.list_collection_instances(connection)] == [10, 20, 21]
+    second, first = db.list_collection_instances(connection, 2)[::-1]
+    assert (first.instance_id, first.sleeve_condition, first.notes) == (20, None, None)
+    assert (second.media_condition, bool(second.synced_at)) == ("Mint (M)", True)
+    stored = connection.execute(
+        "SELECT sleeve_condition, notes FROM collection_instances WHERE instance_id = 20"
+    ).fetchone()
+    assert (stored[0], stored[1]) == (None, None)
+
+    db.upsert_collection_instance(connection, replace(first, notes="Cracked case", synced_at=None))
+    assert db.list_collection_instances(connection, 2)[0].notes == "Cracked case"
+
+    def failing() -> Iterator[db.CollectionInstanceRow]:
+        yield db.CollectionInstanceRow(instance_id=99, discogs_id=9, folder_id=1)
+        raise RuntimeError("sync failed")
+
+    with pytest.raises(RuntimeError):
+        db.replace_collection_instances(connection, failing())
+    assert [row.instance_id for row in db.list_collection_instances(connection)] == [10, 20, 21]
 
 
 def test_collection_is_replaced_atomically(connection: sqlite3.Connection) -> None:

@@ -130,6 +130,25 @@ class CollectionRow:
     synced_at: str | None = None  # set by the database if not given
 
 
+@dataclass(frozen=True, kw_only=True)
+class CollectionInstanceRow:
+    """One copy of a release in the owner's collection, with its grades as Discogs holds them."""
+
+    instance_id: int
+    discogs_id: int
+    folder_id: int
+    media_condition: str | None = None  # the full Discogs value, such as `Very Good Plus (VG+)`
+    sleeve_condition: str | None = None
+    notes: str | None = None
+    synced_at: str | None = None  # set by the database if not given
+
+    def __post_init__(self) -> None:
+        # Discogs gives an empty string for a field that is not set.
+        for name in ("media_condition", "sleeve_condition", "notes"):
+            if getattr(self, name) == "":
+                object.__setattr__(self, name, None)
+
+
 def _coerce(row: object, name: str, enum: type[StrEnum]) -> None:
     value = getattr(row, name)
     if value is not None:
@@ -223,6 +242,24 @@ def _add_accuraterip_known(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE discs ADD COLUMN ar_known INTEGER")
 
 
+def _add_collection_instances(connection: sqlite3.Connection) -> None:
+    for statement in (
+        """
+        CREATE TABLE collection_instances (
+            instance_id INTEGER PRIMARY KEY,
+            discogs_id INTEGER NOT NULL,
+            folder_id INTEGER NOT NULL,
+            media_condition TEXT,
+            sleeve_condition TEXT,
+            notes TEXT,
+            synced_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX collection_instances_discogs_id ON collection_instances (discogs_id)",
+    ):
+        connection.execute(statement)
+
+
 # Append to this list; never change a migration that has been merged. The position of a migration
 # is its schema version, stored in `PRAGMA user_version`.
 MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
@@ -230,6 +267,7 @@ MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     _add_review_accepted_at,
     _add_rip_times,
     _add_accuraterip_known,
+    _add_collection_instances,
 ]
 
 
@@ -457,6 +495,43 @@ def get_collection_item(connection: sqlite3.Connection, discogs_id: int) -> Coll
 
 def list_collection(connection: sqlite3.Connection) -> list[CollectionRow]:
     return _all(connection, CollectionRow, "SELECT * FROM collection ORDER BY discogs_id")
+
+
+# Collection instances: every copy owned, where `collection` holds each release once.
+
+
+def upsert_collection_instance(connection: sqlite3.Connection, row: CollectionInstanceRow) -> None:
+    if row.synced_at is None:
+        row = replace(row, synced_at=now(connection))
+    _upsert(connection, "collection_instances", row, ("instance_id",))
+
+
+def replace_collection_instances(
+    connection: sqlite3.Connection, rows: Iterable[CollectionInstanceRow]
+) -> None:
+    """Replace every cached copy in one transaction."""
+    with transaction(connection):
+        connection.execute("DELETE FROM collection_instances")
+        for row in rows:
+            upsert_collection_instance(connection, row)
+
+
+def list_collection_instances(
+    connection: sqlite3.Connection, discogs_id: int | None = None
+) -> list[CollectionInstanceRow]:
+    """Every cached copy, or only the copies of one release."""
+    if discogs_id is None:
+        return _all(
+            connection,
+            CollectionInstanceRow,
+            "SELECT * FROM collection_instances ORDER BY discogs_id, instance_id",
+        )
+    return _all(
+        connection,
+        CollectionInstanceRow,
+        "SELECT * FROM collection_instances WHERE discogs_id = ? ORDER BY instance_id",
+        discogs_id,
+    )
 
 
 # Timestamps

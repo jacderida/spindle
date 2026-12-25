@@ -69,7 +69,7 @@ class AddContext:
     connection: sqlite3.Connection
     fetch: Callable[[int], Release]
     download: Callable[[str], bytes]
-    add_to_collection: Callable[[int], None]
+    add_to_collection: Callable[[int], int | None]
     verifier: Verifier
     editor: Editor
     ask: Ask

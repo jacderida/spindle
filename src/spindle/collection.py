@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from spindle import db
 from spindle.discogs import DiscogsClient, DiscogsError, Json
+from spindle.grading import field_ids, instance_row
 from spindle.normalise import album_artist, first_label, positive, text
 
 # Joins the entries of the `formats` and `barcodes` columns.
@@ -17,6 +18,7 @@ CD_FORMATS = ("CD", "CDr")
 class SyncReport:
     stored: int
     cds: int
+    copies: int
 
 
 def sync_collection(
@@ -24,7 +26,7 @@ def sync_collection(
     connection: sqlite3.Connection,
     progress: Callable[[int, int], None] = lambda done, total: None,
 ) -> SyncReport:
-    """Replace the cached collection with what Discogs holds now.
+    """Replace the cached collection, and every copy with its grades, with what Discogs holds now.
 
     Everything is fetched before anything is written, so a failure leaves the old cache.
 
@@ -32,8 +34,12 @@ def sync_collection(
     already in the cache keeps its stored barcodes, which makes later syncs quick. `progress` is
     called with the number of releases fetched and the number to fetch.
     """
-    # A release owned more than once is stored once.
-    items = {item["basic_information"]["id"]: item for item in client.collection()}
+    every = client.collection()
+    ids = field_ids(client.collection_fields())
+    copies = [instance_row(item, ids) for item in every]
+    # A release owned more than once is stored once in `collection`, and once per copy in
+    # `collection_instances`.
+    items = {item["basic_information"]["id"]: item for item in every}
     cached = {row.discogs_id: row for row in db.list_collection(connection)}
     cds = {key for key, item in items.items() if _is_cd(item["basic_information"])}
 
@@ -43,11 +49,13 @@ def sync_collection(
         barcodes[release_id] = _barcodes(client, release_id)
         progress(done, len(missing))
 
-    db.replace_collection(
-        connection,
-        [_row(item["basic_information"], barcodes.get(key, "")) for key, item in items.items()],
-    )
-    return SyncReport(stored=len(items), cds=len(cds))
+    with db.transaction(connection):
+        db.replace_collection(
+            connection,
+            [_row(item["basic_information"], barcodes.get(key, "")) for key, item in items.items()],
+        )
+        db.replace_collection_instances(connection, copies)
+    return SyncReport(stored=len(items), cds=len(cds), copies=len(copies))
 
 
 def _is_cd(information: Json) -> bool:

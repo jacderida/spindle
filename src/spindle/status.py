@@ -12,6 +12,7 @@ from spindle.check import holds_flac
 from spindle.collection import CD_FORMATS, SEPARATOR
 from spindle.config import Config
 from spindle.duration import format_duration
+from spindle.grading import short_code
 from spindle.importer import accepted_review, import_started, is_tagged
 from spindle.review import ReviewError
 from spindle.staging import StagedDisc, StagingError, staged_discs
@@ -21,7 +22,17 @@ from spindle.unconfirmed import style
 _STRENGTH = (db.TrackResult.UNVERIFIED, db.TrackResult.SELF_VERIFIED, db.TrackResult.VERIFIED)
 
 
-def format_status(config: Config, connection: sqlite3.Connection, *, missing: bool = False) -> str:
+# The groups ungraded collection items are counted and listed in, in order.
+_GROUPS = ("CD", "Vinyl", "other")
+
+
+def format_status(
+    config: Config,
+    connection: sqlite3.Connection,
+    *,
+    missing: bool = False,
+    ungraded: bool = False,
+) -> str:
     releases = db.list_releases(connection)
     return "\n".join(
         [
@@ -31,6 +42,7 @@ def format_status(config: Config, connection: sqlite3.Connection, *, missing: bo
             *_in_progress(config, connection),
             *_placeholders(config, releases),
             *_missing(connection, releases, missing),
+            *_ungraded(connection, ungraded),
             *_unidentified(releases),
         ]
     )
@@ -159,7 +171,57 @@ def _missing(
 
 def _is_cd(formats: str) -> bool:
     """Whether a `collection.formats` value names a CD among its formats."""
-    return any(entry.split(", ")[0] in CD_FORMATS for entry in formats.split(SEPARATOR))
+    return any(name in CD_FORMATS for name in _format_names(formats))
+
+
+def _format_names(formats: str) -> list[str]:
+    return [entry.split(", ")[0] for entry in formats.split(SEPARATOR)]
+
+
+def _ungraded(connection: sqlite3.Connection, listed: bool) -> list[str]:
+    """Copies in the collection without both a media and a sleeve grade. Notes do not count."""
+    copies = db.list_collection_instances(connection)
+    items = {item.discogs_id: item for item in db.list_collection(connection)}
+    # A sync caches every copy of every release, and `grade` every copy of the release it grades,
+    # so a cached release without a cached copy means the copies are not all known: the database
+    # was migrated, and perhaps a release graded, but the collection has not been synced since.
+    synced = {copy.discogs_id for copy in copies}
+    if any(discogs_id not in synced for discogs_id in items):
+        return ["Collection items without a grade: unknown (run spindle collection sync)"]
+    ungraded = [
+        (copy, items.get(copy.discogs_id) or db.CollectionRow(discogs_id=copy.discogs_id))
+        for copy in copies
+        if not (copy.media_condition and copy.sleeve_condition)
+    ]
+    counts = Counter(_group(item) for _, item in ungraded)
+    line = f"Collection items without a grade: {len(ungraded)}"
+    if parts := [f"{group}: {counts[group]}" for group in _GROUPS if counts[group]]:
+        line += f" ({', '.join(parts)})"
+    lines = [line]
+    if listed:
+        for copy, item in sorted(
+            ungraded,
+            key=lambda pair: (
+                _GROUPS.index(_group(pair[1])),
+                pair[1].artist.casefold(),
+                pair[1].title.casefold(),
+            ),
+        ):
+            lines.append(
+                f"  {item.discogs_id}  [{item.catno or 'none'}] {item.artist} - {item.title}  "
+                f"media: {short_code(copy.media_condition)}, "
+                f"sleeve: {short_code(copy.sleeve_condition)}"
+            )
+    elif ungraded:
+        lines[0] += " (list them with --ungraded)"
+    return lines
+
+
+def _group(item: db.CollectionRow) -> str:
+    names = _format_names(item.formats)
+    if any(name in CD_FORMATS for name in names):
+        return "CD"
+    return "Vinyl" if "Vinyl" in names else "other"
 
 
 def _unidentified(releases: list[db.ReleaseRow]) -> list[str]:

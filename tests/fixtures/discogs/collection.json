@@ -7,6 +7,21 @@
     {
       "id": 200,
       "instance_id": 2000,
+      "folder_id": 1,
+      "notes": [
+        {
+          "field_id": 1,
+          "value": "Very Good Plus (VG+)"
+        },
+        {
+          "field_id": 2,
+          "value": "Near Mint (NM or M-)"
+        },
+        {
+          "field_id": 3,
+          "value": "Small scratch on track 3"
+        }
+      ],
       "basic_information": {
         "id": 200,
         "master_id": 0,
@@ -38,7 +53,18 @@
     },
     {
       "id": 200,
-      "instance_id": 2000,
+      "instance_id": 2001,
+      "folder_id": 5,
+      "notes": [
+        {
+          "field_id": 1,
+          "value": "Mint (M)"
+        },
+        {
+          "field_id": 2,
+          "value": ""
+        }
+      ],
       "basic_information": {
         "id": 200,
         "master_id": 0,
@@ -71,6 +97,8 @@
     {
       "id": 300,
       "instance_id": 3000,
+      "folder_id": 1,
+      "notes": [],
       "basic_information": {
         "id": 300,
         "master_id": 0,

@@ -51,6 +51,21 @@ def seed(root: Path) -> None:
                     discogs_id=number, artist="A", title=f"T{number}", formats=formats
                 ),
             )
+        # Graded only with both grades; 8 has no collection row, so its format is unknown.
+        for instance, number, values in [
+            (10, 1, {"media_condition": "Mint (M)", "sleeve_condition": "Generic"}),
+            (40, 4, {"media_condition": "Mint (M)"}),
+            (60, 6, {"media_condition": "Good (G)", "sleeve_condition": "Good (G)"}),
+            (61, 6, {"notes": "Cracked case"}),
+            (70, 7, {}),
+            (80, 8, {"sleeve_condition": "No Cover"}),
+        ]:
+            db.upsert_collection_instance(
+                connection,
+                db.CollectionInstanceRow(
+                    instance_id=instance, discogs_id=number, folder_id=1, **values
+                ),
+            )
     (root / "archive" / "L" / "empty").mkdir(parents=True)
     (root / "archive" / "L" / "filled").mkdir()
     (root / "archive" / "L" / "filled" / "01.flac").write_bytes(b"flac")
@@ -84,10 +99,112 @@ Work in progress:
 Empty placeholders: 1
   {root / "archive" / "L" / "empty"}
 Collection CDs not yet in the archive: 2 (list them with --missing)
+Collection items without a grade: 4 (CD: 2, Vinyl: 1, other: 1) (list them with --ungraded)
 Releases without a Discogs ID: 2 (match them with `spindle backfill`)
 """
     assert status() == expected
     assert "  4  [none] A - T4\n  6  [none] A - T6\n" in status("--missing")
+    listed = status("--ungraded")
+    assert "Collection items without a grade: 4 (CD: 2, Vinyl: 1, other: 1)\n" in listed
+    assert (
+        "  4  [none] A - T4  media: M, sleeve: -\n"
+        "  6  [none] A - T6  media: -, sleeve: -\n"
+        "  7  [none] A - T7  media: -, sleeve: -\n"
+        "  8  [none]  -   media: -, sleeve: No Cover\n"
+    ) in listed
+
+
+def ungraded_line(output: str) -> str:
+    (line,) = [line for line in output.splitlines() if line.startswith("Collection items")]
+    return line
+
+
+def test_ungraded_items_are_listed_by_group_then_artist_then_title(root: Path) -> None:
+    with closing(db.connect(root / "spindle.db")) as connection:
+        for number, artist, title, formats in [
+            (1, "b", "Z", "Vinyl, LP"),
+            (2, "B", "A", "CD, Album"),
+            (3, "a", "Z", "Cassette"),
+            (4, "C", "A", "Vinyl, LP; CD"),  # a CD as well, so it is counted as one
+            (5, "A", "Y", "CDr"),
+            (6, "A", "X", "Vinyl"),
+        ]:
+            db.upsert_collection_item(
+                connection,
+                db.CollectionRow(
+                    discogs_id=number,
+                    artist=artist,
+                    title=title,
+                    catno=f"C{number}",
+                    formats=formats,
+                ),
+            )
+            db.upsert_collection_instance(
+                connection,
+                db.CollectionInstanceRow(
+                    instance_id=number,
+                    discogs_id=number,
+                    folder_id=1,
+                    media_condition="Very Good Plus (VG+)",
+                ),
+            )
+
+    assert ungraded_line(status()) == (
+        "Collection items without a grade: 6 (CD: 3, Vinyl: 2, other: 1) "
+        "(list them with --ungraded)"
+    )
+    listed = status("--ungraded").split("Collection items without a grade: 6")[1].splitlines()
+    assert [line.split()[0] for line in listed[1:7]] == ["5", "2", "4", "6", "1", "3"]
+    assert listed[1] == "  5  [C5] A - Y  media: VG+, sleeve: -"
+
+
+def test_every_item_graded(root: Path) -> None:
+    with closing(db.connect(root / "spindle.db")) as connection:
+        db.upsert_collection_item(connection, db.CollectionRow(discogs_id=1, formats="CD"))
+        db.upsert_collection_instance(
+            connection,
+            db.CollectionInstanceRow(
+                instance_id=1,
+                discogs_id=1,
+                folder_id=1,
+                media_condition="Mint (M)",
+                sleeve_condition="Shrink-wrapped",
+            ),
+        )
+    assert ungraded_line(status()) == "Collection items without a grade: 0"
+    assert ungraded_line(status("--ungraded")) == "Collection items without a grade: 0"
+
+
+def test_no_collection_has_nothing_ungraded(root: Path) -> None:
+    assert ungraded_line(status()) == "Collection items without a grade: 0"
+
+
+def test_ungraded_stays_unknown_after_grading_one_copy_before_a_sync(root: Path) -> None:
+    """`grade` caches the copy it writes, which must not make the other copies look known."""
+    with closing(db.connect(root / "spindle.db")) as connection:
+        for number in (1, 2):
+            db.upsert_collection_item(connection, db.CollectionRow(discogs_id=number, formats="CD"))
+        db.upsert_collection_instance(
+            connection,
+            db.CollectionInstanceRow(
+                instance_id=10,
+                discogs_id=1,
+                folder_id=1,
+                media_condition="Mint (M)",
+                sleeve_condition="Mint (M)",
+            ),
+        )
+    assert ungraded_line(status()) == (
+        "Collection items without a grade: unknown (run spindle collection sync)"
+    )
+
+
+def test_ungraded_is_unknown_until_the_collection_is_synced_again(root: Path) -> None:
+    with closing(db.connect(root / "spindle.db")) as connection:
+        db.upsert_collection_item(connection, db.CollectionRow(discogs_id=1, formats="CD"))
+    assert ungraded_line(status("--ungraded")) == (
+        "Collection items without a grade: unknown (run spindle collection sync)"
+    )
 
 
 def test_a_non_zero_unconfirmed_count_is_coloured(root: Path) -> None:
