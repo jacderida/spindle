@@ -16,7 +16,14 @@ from spindle.check import CheckError, CheckResult, Outcome, check_release, holds
 from spindle.config import Config, ConfigError
 from spindle.discogs import DiscogsError
 from spindle.encode import encode_release
-from spindle.importer import ImportFailed, accepted_review, import_release, import_started
+from spindle.grading import FIELD_NAMES, PendingGrades, SaveGrades, ask_grades, choose_copy
+from spindle.importer import (
+    ImportFailed,
+    accepted_review,
+    finish_collection,
+    import_release,
+    import_started,
+)
 from spindle.model import Release
 from spindle.naming import release_dir
 from spindle.review import (
@@ -36,8 +43,8 @@ from spindle.toc import Toc, TocError, read_toc
 from spindle.unconfirmed import release_block, rip_block
 from spindle.verify import DiscLookup, TrackVerdict, Verifier
 
-# The answer to the collection question, kept in staging until the import, which for a set is
-# several runs later.
+# The answers to the collection question and the grades, kept in staging until the import, which
+# for a set is several runs later.
 ANSWERS_NAME = "add.json"
 
 _FAILURES = (
@@ -70,6 +77,8 @@ class AddContext:
     fetch: Callable[[int], Release]
     download: Callable[[str], bytes]
     add_to_collection: Callable[[int], int | None]
+    collection_copies: Callable[[int], list[db.CollectionInstanceRow]]  # read live
+    save_grades: SaveGrades
     verifier: Verifier
     editor: Editor
     ask: Ask
@@ -138,6 +147,7 @@ def _rip(context: AddContext, discogs_id: int, disc: int) -> None:
     if check.outcome is Outcome.PLACEHOLDER and check.paths[0] != target:
         echo(f"The placeholder is named differently: it will be renamed to {target} and filled.")
     _ask_about_collection(context, discogs_id)
+    _ask_for_grades(context, discogs_id)
 
     def keep_unverified(track: int) -> bool:
         return context.confirm(
@@ -194,13 +204,50 @@ def _review(context: AddContext, discogs_id: int, shape: ExpectedShape, *, reuse
     )
 
 
-def _stored_answer(config: Config, discogs_id: int) -> bool | None:
+def _read_answers(config: Config, discogs_id: int) -> dict[str, object]:
     path = release_directory(config, discogs_id) / ANSWERS_NAME
     try:
-        answer = json.loads(path.read_text(encoding="utf-8"))["add_to_collection"]
-    except (FileNotFoundError, ValueError, KeyError, TypeError):
-        return None
+        answers = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return answers if isinstance(answers, dict) else {}
+
+
+def _write_answers(config: Config, discogs_id: int, **answers: object) -> None:
+    """Store answers alongside those already stored, so that no question's answer is lost."""
+    _save_answers(config, discogs_id, _read_answers(config, discogs_id) | answers)
+
+
+def _forget_answer(config: Config, discogs_id: int, key: str) -> None:
+    answers = _read_answers(config, discogs_id)
+    if answers.pop(key, None) is not None:
+        _save_answers(config, discogs_id, answers)
+
+
+def _save_answers(config: Config, discogs_id: int, answers: dict[str, object]) -> None:
+    directory = release_directory(config, discogs_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / ANSWERS_NAME).write_text(json.dumps(answers) + "\n", encoding="utf-8")
+
+
+def _stored_answer(config: Config, discogs_id: int) -> bool | None:
+    answer = _read_answers(config, discogs_id).get("add_to_collection")
     return answer if isinstance(answer, bool) else None
+
+
+def _stored_grades(config: Config, discogs_id: int) -> PendingGrades | None:
+    """The grades asked for, or None if there are none or they cannot be read."""
+    grades = _read_answers(config, discogs_id).get("grades")
+    if not isinstance(grades, dict) or "instance_id" not in grades:
+        return None
+    instance_id, changes = grades["instance_id"], grades.get("changes")
+    if instance_id is not None and type(instance_id) is not int:
+        return None
+    if not isinstance(changes, dict) or not all(
+        key in FIELD_NAMES and isinstance(value, str) for key, value in changes.items()
+    ):
+        return None
+    return PendingGrades(instance_id, changes)
 
 
 def _ask_about_collection(context: AddContext, discogs_id: int) -> None:
@@ -213,11 +260,44 @@ def _ask_about_collection(context: AddContext, discogs_id: int) -> None:
     answer = context.confirm(
         "It is not in your Discogs collection. Add it once it has been imported?"
     )
-    directory = release_directory(config, discogs_id)
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / ANSWERS_NAME).write_text(
-        json.dumps({"add_to_collection": answer}) + "\n", encoding="utf-8"
+    _write_answers(config, discogs_id, add_to_collection=answer)
+
+
+def _ask_for_grades(context: AddContext, discogs_id: int) -> None:
+    """Ask for the grades of the CD in hand, to be written to Discogs at import.
+
+    Grading never stops `add`: anything that gets in the way is said, and `spindle grade` can do
+    it later.
+    """
+    config, echo = context.config, context.echo
+    # As with the collection question, an answer left by a run that ripped nothing is not relied on.
+    if _stored_grades(config, discogs_id) is not None and _completed_discs(config, discogs_id):
+        return
+    # Nor is it kept: if this run grades nothing, the import must not apply it.
+    _forget_answer(config, discogs_id, "grades")
+    try:
+        copies = context.collection_copies(discogs_id)
+    except DiscogsError:
+        echo(
+            "Warning: could not read your Discogs collection, so it is not graded now. "
+            f"Grade it later with: spindle grade {discogs_id}"
+        )
+        return
+    if copies:
+        copy = choose_copy(copies, context.ask, echo)
+        instance_id = copy.instance_id
+        current = (copy.media_condition, copy.sleeve_condition, copy.notes)
+    elif _stored_answer(config, discogs_id):
+        echo("Grading the new copy, which the import adds to your Discogs collection.")
+        instance_id, current = None, (None, None, None)
+    else:
+        echo("Not in your Discogs collection, so it cannot be graded.")
+        return
+    media, sleeve, notes = current
+    changes = ask_grades(
+        context.ask, echo, media_condition=media, sleeve_condition=sleeve, notes=notes
     )
+    _write_answers(config, discogs_id, grades={"instance_id": instance_id, "changes": changes})
 
 
 def _finish(context: AddContext, discogs_id: int, *, resume: bool) -> None:
@@ -228,7 +308,19 @@ def _finish(context: AddContext, discogs_id: int, *, resume: bool) -> None:
         row = db.get_release_by_discogs_id(connection, discogs_id)
         target = config.archive_dir / row.path if row and row.path else None
         if target and target.is_dir() and holds_flac(target):
-            echo(f"Nothing to do: already imported to {target}")
+            # An import interrupted after staging was deleted may not have finished with the
+            # collection, nor reached the steps after it.
+            if not finish_collection(
+                connection,
+                discogs_id,
+                add_to_collection=context.add_to_collection,
+                collection_copies=context.collection_copies,
+                save_grades=context.save_grades,
+                echo=echo,
+            ):
+                echo(f"Nothing to do: already imported to {target}")
+                return
+            _after_import(context, discogs_id, accepted_review(connection, discogs_id))
             return
         raise AddStopped(
             f"No disc of release {discogs_id} is ripped. Run: spindle add --id {discogs_id}"
@@ -241,6 +333,7 @@ def _finish(context: AddContext, discogs_id: int, *, resume: bool) -> None:
         shape = {disc.number: len(disc.tracks) for disc in complete}
         release = _review(context, discogs_id, shape, reuse=True)
         _ask_about_collection(context, discogs_id)
+        _ask_for_grades(context, discogs_id)
     if release is None:
         raise ReviewError("No accepted review.")
 
@@ -271,15 +364,21 @@ def _finish(context: AddContext, discogs_id: int, *, resume: bool) -> None:
         connection,
         discogs_id,
         add_to_collection=context.add_to_collection,
+        save_grades=context.save_grades,
         confirm=context.confirm,
         echo=echo,
         collection_answer=_stored_answer(config, discogs_id) or False,
+        grades=_stored_grades(config, discogs_id),
     )
+    _after_import(context, discogs_id, release)
+
+
+def _after_import(context: AddContext, discogs_id: int, release: Release | None) -> None:
     _eject(context)
     # Last of all, and for every disc of the release: a set ripped one disc at a time left the
     # earlier discs' warnings far up the scrollback.
-    if block := release_block(connection, discogs_id, release):
-        echo(block)
+    if release is not None and (block := release_block(context.connection, discogs_id, release)):
+        context.echo(block)
 
 
 def _eject(context: AddContext) -> None:

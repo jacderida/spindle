@@ -1,6 +1,7 @@
 """The command line interface."""
 
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing, nullcontext
 from functools import cache
 from pathlib import Path
@@ -19,7 +20,7 @@ from spindle.collection import sync_collection
 from spindle.config import ConfigError, load_config
 from spindle.discogs import DiscogsClient, DiscogsError
 from spindle.encode import encode_release
-from spindle.grading import GradingError, grade_release
+from spindle.grading import GradingError, grade_release, read_copies, write_grades
 from spindle.importer import ImportFailed, import_release
 from spindle.rebuild import rebuild as rebuild_database
 from spindle.release import fetch_release
@@ -316,11 +317,24 @@ def import_(
                 return client.add_to_collection(number)
 
         with closing(db.connect(config.database)) as connection:
+
+            def save_grades(
+                number: int, instance_id: int | None, changes: Mapping[str, str]
+            ) -> None:
+                # As above, a missing token only earns a warning.
+                try:
+                    token = config.require_discogs_token()
+                except ConfigError as error:
+                    raise DiscogsError(str(error)) from error
+                with DiscogsClient(token) as client:
+                    write_grades(client, connection, number, instance_id, changes)
+
             import_release(
                 config,
                 connection,
                 release_id,
                 add_to_collection=add_to_collection,
+                save_grades=save_grades,
                 confirm=_confirm,
                 echo=typer.echo,
                 force=force,
@@ -387,6 +401,10 @@ def add(
                 fetch=fetched,
                 download=client.download_image,
                 add_to_collection=client.add_to_collection,
+                collection_copies=lambda number: read_copies(client, number),
+                save_grades=lambda number, instance_id, changes: write_grades(
+                    client, connection, number, instance_id, changes
+                ),
                 verifier=AccurateRipVerifier(),
                 editor=tools.edit_file,
                 ask=_ask,

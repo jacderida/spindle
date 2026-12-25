@@ -36,7 +36,9 @@ The project is at an early stage. These commands are implemented:
   If the release is not in your Discogs collection it offers to add it; `--yes` skips the question
   and does not add.
 - `spindle add --id <discogs-id>`, `--barcode <digits>` or `--catno <text>` does all of the above
-  for the CD in the drive, asking every question before it starts ripping. For a set, it ejects
+  for the CD in the drive, asking every question before it starts ripping, the media and sleeve
+  grades and notes included. The grades are saved to your Discogs collection when the release is
+  imported, to the copy added then if it was not already there. For a set, it ejects
   after each disc and prints the command for the next, ending with `--disc N`. After a failure,
   `--resume` carries on from what is staged. Once the release is imported it names the unconfirmed
   tracks of every one of its discs, including the discs ripped by earlier runs.

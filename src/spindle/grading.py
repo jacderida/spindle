@@ -30,6 +30,26 @@ class GradingError(Exception):
     """A release cannot be graded. The message says why."""
 
 
+class UnclearCopy(GradingError):
+    """No copy was named, and the collection does not hold exactly one."""
+
+
+@dataclass(frozen=True)
+class PendingGrades:
+    """Grades asked for by `add`, to be written to Discogs at import.
+
+    `instance_id` is the copy to grade, or None for the copy the import adds. `changes` is what
+    `ask_grades` returned.
+    """
+
+    instance_id: int | None
+    changes: dict[str, str]
+
+
+# A callable that writes changes to one copy of a release: by instance ID, or the only copy.
+SaveGrades = Callable[[int, int | None, Mapping[str, str]], None]
+
+
 @dataclass(frozen=True)
 class Grade:
     code: str  # what is typed and shown
@@ -202,6 +222,47 @@ def save_grades(
         db.upsert_collection_instance(connection, replace(copy, **changes, synced_at=None))
         for other in others:
             db.upsert_collection_instance(connection, replace(other, synced_at=None))
+
+
+def read_copies(client: DiscogsClient, discogs_id: int) -> list[db.CollectionInstanceRow]:
+    """Every copy of a release in the collection, read live, with its grades and notes."""
+    return _read_copies(client, discogs_id)[0]
+
+
+def _read_copies(
+    client: DiscogsClient, discogs_id: int
+) -> tuple[list[db.CollectionInstanceRow], dict[str, int]]:
+    items = client.collection_copies(discogs_id)
+    if not items:
+        return [], {}
+    ids = field_ids(client.collection_fields())
+    return [instance_row(item, ids) for item in items], ids
+
+
+def write_grades(
+    client: DiscogsClient,
+    connection: sqlite3.Connection,
+    discogs_id: int,
+    instance_id: int | None,
+    changes: Mapping[str, str],
+) -> None:
+    """Write changes to one copy of a release: the one with `instance_id`, or else the only one.
+
+    The copies are read live first, for the copy's folder and to cache its siblings.
+    """
+    rows, ids = _read_copies(client, discogs_id)
+    if instance_id is None:
+        if len(rows) != 1:
+            raise UnclearCopy(f"Release {discogs_id} has {len(rows)} copies in your collection.")
+        copy = rows[0]
+    else:
+        copy = next((row for row in rows if row.instance_id == instance_id), None)
+        if copy is None:
+            raise GradingError(
+                f"Copy {instance_id} of release {discogs_id} is not in your Discogs collection."
+            )
+    others = [row for row in rows if row.instance_id != copy.instance_id]
+    save_grades(client, connection, copy, changes, ids, others=others)
 
 
 def grade_release(

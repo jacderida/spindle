@@ -224,6 +224,17 @@ def _initial_schema(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+@dataclass(frozen=True, kw_only=True)
+class PendingCollectionRow:
+    """What an import still owes the Discogs collection, kept until it is done or reported."""
+
+    discogs_id: int
+    add_to_collection: bool  # the release is still to be added
+    add_started: bool = False  # the request to add it may have been sent
+    instance_id: int | None = None  # the copy to grade; None for the new copy, or the only one
+    changes: str | None = None  # JSON: the grades, by field, with "" meaning clear; None for none
+
+
 def _add_review_accepted_at(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE releases ADD COLUMN review_accepted_at TEXT")
 
@@ -260,6 +271,20 @@ def _add_collection_instances(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _add_pending_collection(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE pending_collection (
+            discogs_id INTEGER PRIMARY KEY,
+            add_to_collection INTEGER NOT NULL,
+            add_started INTEGER NOT NULL,
+            instance_id INTEGER,
+            changes TEXT
+        )
+        """
+    )
+
+
 # Append to this list; never change a migration that has been merged. The position of a migration
 # is its schema version, stored in `PRAGMA user_version`.
 MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
@@ -268,6 +293,7 @@ MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     _add_rip_times,
     _add_accuraterip_known,
     _add_collection_instances,
+    _add_pending_collection,
 ]
 
 
@@ -532,6 +558,34 @@ def list_collection_instances(
         "SELECT * FROM collection_instances WHERE discogs_id = ? ORDER BY instance_id",
         discogs_id,
     )
+
+
+# Pending collection work: the add and the grades an import owes Discogs, kept until done, so that
+# an interruption cannot lose them.
+
+
+def upsert_pending_collection(connection: sqlite3.Connection, row: PendingCollectionRow) -> None:
+    _upsert(connection, "pending_collection", row, ("discogs_id",))
+
+
+def get_pending_collection(
+    connection: sqlite3.Connection, discogs_id: int
+) -> PendingCollectionRow | None:
+    row = _one(
+        connection,
+        PendingCollectionRow,
+        "SELECT * FROM pending_collection WHERE discogs_id = ?",
+        discogs_id,
+    )
+    if row is None:
+        return None
+    return replace(
+        row, add_to_collection=bool(row.add_to_collection), add_started=bool(row.add_started)
+    )
+
+
+def delete_pending_collection(connection: sqlite3.Connection, discogs_id: int) -> None:
+    connection.execute("DELETE FROM pending_collection WHERE discogs_id = ?", (discogs_id,))
 
 
 # Timestamps

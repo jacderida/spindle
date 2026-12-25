@@ -3,7 +3,7 @@
 import errno
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing
 from pathlib import Path
 
@@ -13,7 +13,8 @@ from conftest import MakeFlac
 from spindle import db, importer
 from spindle.config import Config
 from spindle.discogs import DiscogsError
-from spindle.importer import ImportFailed, import_release
+from spindle.grading import GradingError, PendingGrades, UnclearCopy
+from spindle.importer import ImportFailed, finish_collection, import_release
 from spindle.model import Disc, Release, Track
 from spindle.staging import StagingError
 from spindle.tag import tag_release
@@ -59,6 +60,12 @@ class Harness:
         self.questions: list[str] = []
         self.answer = False
         self.added: list[int] = []
+        self.new_instance: int | None = None  # what adding to the collection returns
+        self.add_error: BaseException | None = None
+        self.copies: list[db.CollectionInstanceRow] = []  # what a live read of the collection finds
+        self.copies_error: Exception | None = None
+        self.saved: list[tuple[int, int | None, dict[str, str]]] = []
+        self.save_error: Exception | None = None
         self.output: list[str] = []
 
     def wavs(self, disc: int, count: int) -> Path:
@@ -91,12 +98,45 @@ class Harness:
         self.questions.append(question)
         return self.answer
 
+    def add_to_collection(self, release_id: int) -> int | None:
+        if self.add_error is not None:
+            raise self.add_error
+        self.added.append(release_id)
+        return self.new_instance
+
+    def collection_copies(self, release_id: int) -> list[db.CollectionInstanceRow]:
+        if self.copies_error is not None:
+            raise self.copies_error
+        return self.copies
+
+    def finish(self) -> bool:
+        """`add --resume` on the release, once it is imported."""
+        return finish_collection(
+            self.connection,
+            RELEASE,
+            add_to_collection=self.add_to_collection,
+            collection_copies=self.collection_copies,
+            save_grades=self.save_grades,
+            echo=self.output.append,
+        )
+
+    def owed(self) -> db.PendingCollectionRow | None:
+        return db.get_pending_collection(self.connection, RELEASE)
+
+    def save_grades(
+        self, release_id: int, instance_id: int | None, changes: Mapping[str, str]
+    ) -> None:
+        if self.save_error is not None:
+            raise self.save_error
+        self.saved.append((release_id, instance_id, dict(changes)))
+
     def run(self, **options: object) -> Path:
         return import_release(
             self.config,
             self.connection,
             RELEASE,
-            add_to_collection=self.added.append,
+            add_to_collection=self.add_to_collection,
+            save_grades=self.save_grades,
             confirm=self.confirm,
             echo=self.output.append,
             **options,
@@ -495,6 +535,7 @@ def test_failing_to_add_to_the_collection_is_a_warning(harness: Harness) -> None
         harness.connection,
         RELEASE,
         add_to_collection=refuse,
+        save_grades=harness.save_grades,
         confirm=lambda question: True,
         echo=harness.output.append,
     )
@@ -511,3 +552,236 @@ def test_a_row_with_rip_results_keeps_them(harness: Harness) -> None:
     kept = db.get_release_by_discogs_id(harness.connection, 7)
     assert (kept.path, kept.state) == (None, "staging")
     assert harness.row().path == TARGET
+
+
+MEDIA = {"media_condition": "Very Good Plus (VG+)"}
+
+
+@pytest.mark.parametrize("options", [{}, {"yes": True}])
+def test_stored_grades_are_saved_to_the_copy_named(harness: Harness, options: dict) -> None:
+    harness.stage()
+    db.upsert_collection_item(harness.connection, db.CollectionRow(discogs_id=RELEASE))
+    harness.run(grades=PendingGrades(7, MEDIA), **options)
+    assert harness.saved == [(RELEASE, 7, MEDIA)]
+    assert harness.output[-1] == "Grades saved to your Discogs collection."
+
+
+def test_grades_for_the_new_copy_go_to_the_instance_just_added(harness: Harness) -> None:
+    harness.stage()
+    harness.new_instance = 555
+    harness.run(collection_answer=True, grades=PendingGrades(None, MEDIA))
+    assert harness.added == [RELEASE]
+    assert harness.saved == [(RELEASE, 555, MEDIA)]
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_grades_for_the_new_copy_without_a_new_instance_go_to_the_only_copy(
+    harness: Harness, answer: bool
+) -> None:
+    # Either the add was declined, or Discogs did not say which instance it made. The saver then
+    # grades the only copy, if there is exactly one.
+    harness.stage()
+    harness.run(collection_answer=answer, grades=PendingGrades(None, MEDIA))
+    assert harness.saved == [(RELEASE, None, MEDIA)]
+
+
+def test_an_unclear_copy_is_a_warning(harness: Harness) -> None:
+    harness.stage()
+    harness.save_error = UnclearCopy("two copies")
+    target = harness.run(collection_answer=False, grades=PendingGrades(None, MEDIA))
+    assert target == harness.target
+    assert harness.output[-1] == (
+        "Warning: the grades were not saved, because it is not clear which copy in your Discogs "
+        f"collection to grade. Run: spindle grade {RELEASE}"
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DiscogsError("Discogs returned 500 for api.discogs.com/somewhere."),
+        GradingError("Copy 7 of release 12345 is not in your Discogs collection."),
+    ],
+)
+def test_failing_to_save_the_grades_is_a_warning(harness: Harness, error: Exception) -> None:
+    harness.stage()
+    harness.save_error = error
+    target = harness.run(collection_answer=False, grades=PendingGrades(7, MEDIA))
+    assert target == harness.target
+    assert harness.row().path == TARGET
+    assert not harness.staging.exists()
+    message = str(error).rstrip(".")
+    assert harness.output[-1] == (
+        f"Warning: could not save the grades to Discogs: {message}. Run: spindle grade {RELEASE}"
+    )
+
+
+@pytest.mark.parametrize("grades", [None, PendingGrades(7, {}), PendingGrades(None, {})])
+def test_nothing_is_saved_without_changes(harness: Harness, grades: PendingGrades | None) -> None:
+    harness.stage()
+    harness.run(collection_answer=False, grades=grades)
+    assert harness.saved == []
+    assert not harness.said("Grades")
+
+
+@pytest.mark.parametrize(
+    "error", [sqlite3.OperationalError("database is locked"), db.DatabaseError("no database")]
+)
+def test_failing_to_cache_the_saved_grades_is_a_warning(harness: Harness, error: Exception) -> None:
+    harness.stage()
+    harness.save_error = error
+    target = harness.run(collection_answer=False, grades=PendingGrades(7, MEDIA))
+    assert target == harness.target
+    assert harness.row().path == TARGET
+    assert harness.output[-1] == (
+        "Warning: the grades were saved to your Discogs collection, but the local cache could not "
+        f"be updated: {error}. Run: spindle collection sync"
+    )
+
+
+class Interrupted(BaseException):
+    """The process stopping, as Ctrl-C or a power cut would stop it."""
+
+
+def interrupted_import(harness: Harness, **options: object) -> None:
+    with pytest.raises(Interrupted):
+        harness.run(**options)
+    # The release is imported and staging, with `add.json`, has gone.
+    assert not harness.staging.exists()
+    assert harness.row().path == TARGET
+    harness.add_error = harness.save_error = None
+
+
+@pytest.mark.parametrize(
+    ("grades", "new_instance", "kept"),
+    [(PendingGrades(7, MEDIA), None, 7), (PendingGrades(None, MEDIA), 555, 555)],
+)
+def test_grades_survive_an_interruption_in_the_grade_write(
+    harness: Harness, grades: PendingGrades, new_instance: int | None, kept: int
+) -> None:
+    harness.stage()
+    harness.new_instance = new_instance
+    harness.save_error = Interrupted()
+    interrupted_import(harness, collection_answer=True, grades=grades)
+    added = list(harness.added)
+
+    assert harness.finish()
+    assert harness.added == added  # not added a second time
+    assert harness.saved == [(RELEASE, kept, MEDIA)]
+    assert harness.output[-1] == "Grades saved to your Discogs collection."
+    assert harness.owed() is None
+
+
+@pytest.mark.parametrize("grades", [PendingGrades(None, MEDIA), None])
+def test_an_add_interrupted_before_discogs_has_it_is_made_on_resume(
+    harness: Harness, grades: PendingGrades | None
+) -> None:
+    harness.stage()
+    harness.add_error = Interrupted()
+    interrupted_import(harness, collection_answer=True, grades=grades)
+    assert harness.owed().add_to_collection
+
+    harness.new_instance = 555
+    assert harness.finish()
+    assert harness.added == [RELEASE]
+    assert harness.saved == ([(RELEASE, 555, MEDIA)] if grades else [])
+    assert "Added to your Discogs collection." in harness.output
+    assert harness.owed() is None
+
+
+def test_an_add_that_reached_discogs_is_not_made_again(harness: Harness) -> None:
+    harness.stage()
+    harness.add_error = Interrupted()
+    interrupted_import(harness, collection_answer=True, grades=PendingGrades(None, MEDIA))
+
+    # The request was in flight: Discogs made the copy, but its ID never came back.
+    harness.copies = [db.CollectionInstanceRow(instance_id=555, discogs_id=RELEASE, folder_id=1)]
+    assert harness.finish()
+    assert harness.added == []
+    assert harness.saved == [(RELEASE, None, MEDIA)]  # the only copy
+    assert harness.owed() is None
+
+
+def test_an_unreadable_collection_keeps_what_is_owed(harness: Harness) -> None:
+    harness.stage()
+    harness.add_error = Interrupted()
+    interrupted_import(harness, collection_answer=True, grades=PendingGrades(None, MEDIA))
+
+    harness.copies_error = DiscogsError("Discogs returned 500.")
+    assert harness.finish()
+    assert (harness.added, harness.saved) == ([], [])
+    assert f"Run: spindle add --id {RELEASE} --resume" in harness.output[-1]
+    assert harness.owed() is not None
+
+    harness.copies_error = None
+    harness.new_instance = 555
+    assert harness.finish()
+    assert harness.saved == [(RELEASE, 555, MEDIA)]
+    assert harness.owed() is None
+
+
+@pytest.mark.parametrize("error", [None, DiscogsError("Discogs returned 500.")])
+@pytest.mark.parametrize("grades", [PendingGrades(None, MEDIA), None])
+def test_nothing_is_owed_once_done_or_reported(
+    harness: Harness, error: Exception | None, grades: PendingGrades | None
+) -> None:
+    harness.stage()
+    harness.add_error = harness.save_error = error
+    harness.run(collection_answer=True, grades=grades)
+    assert harness.owed() is None
+    assert not harness.finish()
+
+
+def test_an_answer_asked_at_import_is_not_kept(harness: Harness) -> None:
+    harness.stage()
+    harness.answer = True
+    harness.add_error = Interrupted()
+    interrupted_import(harness)
+    assert harness.owed() is None
+
+
+def test_an_add_never_sent_is_made_even_when_a_copy_is_there(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The cache missed copy 7, which was graded. Interrupted before the add was sent, the resume
+    # makes it, as the import would have, without reading the collection.
+    harness.stage()
+
+    def stop(*args: object) -> None:
+        raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(importer, "_start_add", stop)
+        interrupted_import(harness, collection_answer=True, grades=PendingGrades(7, MEDIA))
+    assert not harness.owed().add_started
+
+    harness.copies = [db.CollectionInstanceRow(instance_id=7, discogs_id=RELEASE, folder_id=1)]
+    harness.copies_error = AssertionError("the collection was read")
+    harness.new_instance = 555
+    assert harness.finish()
+    assert harness.added == [RELEASE]
+    assert harness.saved == [(RELEASE, 7, MEDIA)]
+    assert harness.owed() is None
+
+
+@pytest.mark.parametrize("grades", [PendingGrades(7, MEDIA), PendingGrades(7, {}), None])
+def test_an_add_in_flight_beside_a_copy_already_there_is_reported(
+    harness: Harness, grades: PendingGrades | None
+) -> None:
+    # The cache missed copy 7. The add was sent, so copy 7 may or may not be all there is.
+    harness.stage()
+    harness.add_error = Interrupted()
+    interrupted_import(harness, collection_answer=True, grades=grades)
+    assert harness.owed().add_started
+
+    harness.copies = [db.CollectionInstanceRow(instance_id=7, discogs_id=RELEASE, folder_id=1)]
+    assert harness.finish()
+    assert harness.added == []
+    assert any(
+        "interrupted while adding the release to your Discogs collection, which now holds 1 copy"
+        in line
+        and "Check your collection" in line
+        for line in harness.output
+    )
+    assert harness.saved == ([(RELEASE, 7, MEDIA)] if grades and grades.changes else [])
+    assert harness.owed() is None

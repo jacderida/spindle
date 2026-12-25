@@ -19,7 +19,7 @@ import json
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -30,6 +30,7 @@ from spindle.archive import COVER_NAME
 from spindle.check import holds_flac
 from spindle.config import Config
 from spindle.discogs import DiscogsError
+from spindle.grading import GradingError, PendingGrades, SaveGrades, UnclearCopy
 from spindle.model import Release
 from spindle.naming import NO_LABEL, clean_catno, release_dir, track_filename, track_path
 from spindle.review import document_problems, saved_review
@@ -79,16 +80,24 @@ def import_release(
     discogs_id: int,
     *,
     add_to_collection: Callable[[int], int | None],
+    save_grades: SaveGrades,
     confirm: Callable[[str], bool],
     echo: Callable[[str], None],
     force: bool = False,
     yes: bool = False,
     collection_answer: bool | None = None,
+    grades: PendingGrades | None = None,
 ) -> Path:
     """Move the release into the archive, record it and delete its staging directory.
 
     If it is not in the cached collection, `collection_answer` says whether to add it. Without
     one, `confirm` is asked, unless `yes`, which does not add.
+
+    `grades`, as `add` asked for them, are then written to the Discogs collection. They are read
+    by the caller beforehand, because they are kept in staging, which this deletes. From the
+    moment the release is recorded until they are written, or the failure has been reported, they
+    are kept in the database instead, with an add to the collection already agreed, so that an
+    interruption cannot lose either: see `finish_collection`.
     """
     release = accepted_review(connection, discogs_id)
     if release is None or document_problems(release):
@@ -113,18 +122,115 @@ def import_release(
     cover = _File(staging / COVER_NAME, target / COVER_NAME)
     _move_all(target, [*files, cover] if cover.source.is_file() else files)
 
-    _record(connection, release, relative.as_posix())
+    answer = False if yes and collection_answer is None else collection_answer
+    owed = db.PendingCollectionRow(
+        discogs_id=discogs_id,
+        # An answer asked for later, by `confirm`, is not known yet, so it cannot be kept.
+        add_to_collection=answer is True and db.get_collection_item(connection, discogs_id) is None,
+        instance_id=grades.instance_id if grades is not None else None,
+        changes=json.dumps(grades.changes) if grades is not None and grades.changes else None,
+    )
+    with db.transaction(connection):
+        _record(connection, release, relative.as_posix())
+        if owed.add_to_collection or owed.changes is not None:
+            db.upsert_pending_collection(connection, owed)
     _delete_staging(staging, echo)
     echo(f"Imported to {target}")
-    _offer_collection(
+    if owed.add_to_collection:
+        _start_add(connection, owed)
+    added = _offer_collection(
         connection,
         discogs_id,
         add_to_collection=add_to_collection,
         confirm=confirm,
         echo=echo,
-        answer=False if yes and collection_answer is None else collection_answer,
+        answer=answer,
     )
+    if owed.changes is None:
+        _forget(connection, discogs_id)
+        return target
+    instance_id = owed.instance_id if owed.instance_id is not None else added
+    # Done with the add, so that if interrupted now, it is not made again and the copy just added
+    # is still the one graded.
+    _keep(connection, replace(owed, add_to_collection=False, instance_id=instance_id))
+    _save_grades(discogs_id, instance_id, json.loads(owed.changes), save=save_grades, echo=echo)
+    _forget(connection, discogs_id)
     return target
+
+
+def finish_collection(
+    connection: sqlite3.Connection,
+    discogs_id: int,
+    *,
+    add_to_collection: Callable[[int], int | None],
+    collection_copies: Callable[[int], list[db.CollectionInstanceRow]],
+    save_grades: SaveGrades,
+    echo: Callable[[str], None],
+) -> bool:
+    """Finish what an interrupted import owed the collection. Returns whether it owed anything.
+
+    An add never sent is made, as the import would have made it. One that was in flight may have
+    reached Discogs, and making it again would leave a second copy, so the collection is read first.
+    With no copy, the add is made. Copies there are the add's own only when grades for the new copy
+    were asked while the collection held none; otherwise they may have been there before, the
+    cache having missed them, so which it is is reported rather than guessed.
+    """
+    owed = db.get_pending_collection(connection, discogs_id)
+    if owed is None:
+        return False
+    instance_id = owed.instance_id
+    if owed.add_to_collection:
+        copies = []
+        if owed.add_started:
+            try:
+                copies = collection_copies(discogs_id)
+            except DiscogsError as error:
+                echo(
+                    f"Warning: could not read your Discogs collection: {error}\n"
+                    "It is still to be added to it and graded. "
+                    f"Run: spindle add --id {discogs_id} --resume"
+                )
+                return True
+        landed = owed.changes is not None and owed.instance_id is None
+        if not copies:
+            _start_add(connection, owed)
+            added = _add(discogs_id, add_to_collection, echo)
+            instance_id = instance_id if instance_id is not None else added
+        elif not landed:
+            echo(
+                "Warning: the import was interrupted while adding the release to your Discogs "
+                f"collection, which now holds {len(copies)} "
+                f"{'copy' if len(copies) == 1 else 'copies'} of it. They may all have been there "
+                "before, so it is not added again. Check your collection, and add it there if "
+                "the new copy is missing."
+            )
+        owed = replace(owed, add_to_collection=False, add_started=False, instance_id=instance_id)
+        _keep(connection, owed)
+    if owed.changes is not None:
+        _save_grades(discogs_id, instance_id, json.loads(owed.changes), save=save_grades, echo=echo)
+    _forget(connection, discogs_id)
+    return True
+
+
+def _start_add(connection: sqlite3.Connection, owed: db.PendingCollectionRow) -> None:
+    """Record that the add is about to be sent, before it is.
+
+    Not suppressed: an add made without this record could be made a second time on resume.
+    """
+    db.upsert_pending_collection(connection, replace(owed, add_started=True))
+
+
+def _keep(connection: sqlite3.Connection, owed: db.PendingCollectionRow) -> None:
+    # A failure here only loses the progress since the row was first kept.
+    with contextlib.suppress(db.DatabaseError, sqlite3.Error):
+        db.upsert_pending_collection(connection, owed)
+
+
+def _forget(connection: sqlite3.Connection, discogs_id: int) -> None:
+    # Done, or the failure reported. A row left behind only means that `add --resume` reads the
+    # collection again and writes the same grades again.
+    with contextlib.suppress(db.DatabaseError, sqlite3.Error):
+        db.delete_pending_collection(connection, discogs_id)
 
 
 def _placeholder(
@@ -361,16 +467,61 @@ def _offer_collection(
     confirm: Callable[[str], bool],
     echo: Callable[[str], None],
     answer: bool | None,
-) -> None:
+) -> int | None:
+    """Add the release to the collection if wanted. Returns the new copy's instance ID, if known."""
     if db.get_collection_item(connection, discogs_id) is not None:
-        return
+        return None
     if answer is None:
         answer = confirm("It is not in your Discogs collection. Add it?")
     if not answer:
-        return
+        return None
+    return _add(discogs_id, add_to_collection, echo)
+
+
+def _add(
+    discogs_id: int,
+    add_to_collection: Callable[[int], int | None],
+    echo: Callable[[str], None],
+) -> int | None:
+    """Add the release to the collection. Returns the new copy's instance ID, if known."""
     try:
-        add_to_collection(discogs_id)
+        instance_id = add_to_collection(discogs_id)
     except DiscogsError as error:
         echo(f"Warning: could not add it to your Discogs collection: {error}")
+        return None
+    echo("Added to your Discogs collection.")
+    return instance_id
+
+
+def _save_grades(
+    discogs_id: int,
+    instance_id: int | None,
+    changes: Mapping[str, str],
+    *,
+    save: SaveGrades,
+    echo: Callable[[str], None],
+) -> None:
+    """Write the grades. The import has already succeeded, so a failure only earns a warning.
+
+    Without an instance ID, the only copy in the collection is graded.
+    """
+    try:
+        save(discogs_id, instance_id, changes)
+    except UnclearCopy:
+        echo(
+            "Warning: the grades were not saved, because it is not clear which copy in your "
+            f"Discogs collection to grade. Run: spindle grade {discogs_id}"
+        )
+    except (DiscogsError, GradingError) as error:
+        echo(
+            f"Warning: could not save the grades to Discogs: {str(error).rstrip('.')}. "
+            f"Run: spindle grade {discogs_id}"
+        )
+    except (db.DatabaseError, sqlite3.Error) as error:
+        # Only the cache is written after Discogs, so the grades themselves are saved.
+        echo(
+            f"Warning: the grades were saved to your Discogs collection, but the local cache "
+            f"could not be updated: {error}. Run: spindle collection sync"
+        )
     else:
-        echo("Added to your Discogs collection.")
+        echo("Grades saved to your Discogs collection.")
